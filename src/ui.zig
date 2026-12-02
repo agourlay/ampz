@@ -461,9 +461,13 @@ const App = struct {
         const length = if (timeline) |t| t.length / t.rate else 0;
         var buf: [64]u8 = undefined;
         const clock = try std.fmt.bufPrint(&buf, "{d}:{d:0>2} / {d}:{d:0>2}", .{ elapsed / 60, elapsed % 60, length / 60, length % 60 });
-        const clock_width = clock.len * d.normal_pitch;
+        const clock_offset = rail.w -| clock.len * d.normal_pitch;
         try d.rect(rail.x, y + 55, rail.w, 24, theme.chrome);
-        try d.label(rail.x + (rail.w -| clock_width), y + 70, clock_width, theme.muted, .normal, clock);
+        try d.label(rail.x + clock_offset, y + 70, rail.w - clock_offset, theme.muted, .normal, clock);
+        if (a.p.source_info) |info| {
+            const label = try info.label(&buf);
+            try d.label(rail.x, y + 70, clock_offset -| 12, theme.muted, .normal, label);
+        }
         try d.rect(rail.x, rail.y, rail.w, rail.h, theme.slider_rail);
         if (timeline) |t| {
             if (a.p.position > 0) try d.rect(rail.x, rail.y, progress.xAt(a.p.position, t.length) - rail.x + 1, rail.h, theme.accent);
@@ -973,12 +977,14 @@ test "a clock tick presents only the transport progress region" {
     const fds = try @import("test_socket.zig").pair();
     defer sock.close(fds[0]);
     defer sock.close(fds[1]);
-    var display: Display = .{ .fd = fds[0], .base = 1, .window = 2, .gc = 3, .pixmap = 4, .depth = 24, .font_normal = 5, .font_bold = 6 };
-    var p: Player = .{ .alloc = t.allocator, .io = t.io, .dir = .cwd(), .settings = .{ .path = "" }, .seeking = .{ .rate = 44100, .length = 44100 * 10 }, .position = 44100 };
+    var display: Display = .{ .fd = fds[0], .base = 1, .window = 2, .gc = 3, .pixmap = 4, .depth = 24, .font_normal = 5, .font_bold = 6, .width = 560, .height = 420 };
+    var p: Player = .{ .alloc = t.allocator, .io = t.io, .dir = .cwd(), .settings = .{ .path = "" }, .seeking = .{ .rate = 44100, .length = 44100 * 10 }, .position = 44100, .source_info = .{ .format = .FLAC, .kbps = 303 } };
     var app: App = .{ .display = &display, .p = &p, .v = .{ .alloc = t.allocator, .tracks = &.{} }, .folder = "" };
     try app.updateProgress();
     const rail = Layout.make(&display).progressBar().rail;
     var requests: usize = 0;
+    var saw_source = false;
+    var saw_clock = false;
     while (true) {
         var request: [128]u8 = undefined;
         try sock.read(fds[1], request[0..4]);
@@ -988,7 +994,21 @@ test "a clock tick presents only the transport progress region" {
         requests += 1;
         switch (request[0]) {
             56 => {}, // ChangeGC
-            70, 75 => try t.expect(X.u16at(&request, 14) >= rail.y),
+            70 => try t.expect(X.u16at(&request, 14) >= rail.y),
+            75 => {
+                const x = X.u16at(&request, 12);
+                try t.expectEqual(Layout.make(&display).bottom + 70, X.u16at(&request, 14));
+                const expected = if (x == rail.x) "FLAC 303 kbps" else "0:01 / 0:10";
+                try t.expectEqual(expected.len, request[16]);
+                for (expected, 0..) |ch, i| try t.expectEqual(ch, std.mem.readInt(u16, request[18 + 2 * i ..][0..2], .big));
+                if (x == rail.x) {
+                    saw_source = true;
+                } else {
+                    try t.expectEqual(rail.x + rail.w, x + expected.len * display.normal_pitch);
+                    try t.expect(x >= rail.x + "FLAC 303 kbps".len * display.normal_pitch + 12);
+                    saw_clock = true;
+                }
+            },
             62 => {
                 try t.expectEqual(rail.x, X.u16at(&request, 16));
                 try t.expectEqual(rail.y, X.u16at(&request, 18));
@@ -999,4 +1019,5 @@ test "a clock tick presents only the transport progress region" {
         }
     }
     try t.expect(requests <= 12);
+    try t.expect(saw_source and saw_clock);
 }

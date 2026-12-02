@@ -35,6 +35,7 @@ fn xingAt(bytes: []const u8) ?Trimming {
 const Mp3Song = struct {
     data: []const u8,
     frames: []usize,
+    audio_bytes: usize,
     format: mp3.Header,
     lead: usize,
     length: usize,
@@ -47,16 +48,18 @@ const Mp3Song = struct {
         var pos = mp3.tagSize(audio);
         const first = try mp3.nextCancelable(audio, &pos, io) orelse return error.NoLayerIIIFrames;
         const trim = xing(first);
+        var audio_bytes: usize = if (trim == null) first.h.size else 0;
         if (trim == null) try frames.append(alloc, pos - first.h.size);
         while (try mp3.nextCancelable(audio, &pos, io)) |frame| {
             if (frames.items.len % 256 == 0) try io.checkCancel();
             if (frame.h.rate != first.h.rate or frame.h.channels != first.h.channels) return error.ChangingAudioFormat;
             try frames.append(alloc, pos - frame.h.size);
+            audio_bytes += frame.h.size;
         }
         const total = frames.items.len * first.h.samples();
         const gap = trim orelse Trimming{};
         if (total <= gap.lead + gap.tail) return error.EmptyTrack;
-        return .{ .data = data, .frames = try frames.toOwnedSlice(alloc), .format = first.h, .lead = gap.lead, .length = total - gap.lead - gap.tail };
+        return .{ .data = data, .frames = try frames.toOwnedSlice(alloc), .audio_bytes = audio_bytes, .format = first.h, .lead = gap.lead, .length = total - gap.lead - gap.tail };
     }
     pub fn deinit(s: *Mp3Song, alloc: std.mem.Allocator) void {
         alloc.free(s.data);
@@ -86,6 +89,21 @@ const Mp3Song = struct {
         _ = try d.decode(h, bytes[0..h.size], buf);
     }
 };
+const SourceInfo = struct {
+    format: enum { MP3, WAV, FLAC },
+    kbps: u128,
+
+    fn bitrate(bytes: usize, rate: u32, frames: usize) u128 {
+        const denominator = @as(u128, frames) * 1000;
+        return (@as(u128, bytes) * 8 * rate + denominator / 2) / denominator;
+    }
+
+    pub fn label(info: SourceInfo, buf: []u8) ![]const u8 {
+        if (info.kbps == 0) return std.fmt.bufPrint(buf, "{s} <1 kbps", .{@tagName(info.format)});
+        return std.fmt.bufPrint(buf, "{s} {d} kbps", .{ @tagName(info.format), info.kbps });
+    }
+};
+
 pub const Song = union(enum) {
     mp3: Mp3Song,
     wav: Wav,
@@ -107,6 +125,14 @@ pub const Song = union(enum) {
     pub fn rate(s: *const Song) u32 {
         return switch (s.*) {
             inline else => |track| track.format.rate,
+        };
+    }
+    fn sourceInfo(s: *const Song) SourceInfo {
+        return switch (s.*) {
+            // Count all encoded samples represented by the audio frames, including encoder delay and padding.
+            .mp3 => |m| .{ .format = .MP3, .kbps = SourceInfo.bitrate(m.audio_bytes, m.format.rate, m.frames.len * m.format.samples()) },
+            .wav => |w| .{ .format = .WAV, .kbps = SourceInfo.bitrate(w.format.container_bytes * w.format.channels, w.format.rate, 1) },
+            .flac => |f| .{ .format = .FLAC, .kbps = SourceInfo.bitrate(f.data.len, f.format.rate, f.length) },
         };
     }
     fn outputFormat(s: *const Song) pulse.SampleFormat {
@@ -164,6 +190,7 @@ pub const Player = struct {
     dir: std.Io.Dir,
     settings: pulse.Settings,
     song: ?Song = null,
+    source_info: ?SourceInfo = null,
     stream: ?pulse.Stream = null,
     track: ?usize = null,
     paused: bool = false,
@@ -193,7 +220,10 @@ pub const Player = struct {
         const job = if (p.pending) |*j| j else return;
         defer p.pending = null;
         switch (job.*) {
-            .load => |*load| p.song = try load.finish(p.io, cancel),
+            .load => |*load| {
+                p.song = try load.finish(p.io, cancel);
+                p.source_info = p.song.?.sourceInfo();
+            },
             .seek => |*seek_job| {
                 const result = seek_job.finish(p.io, cancel);
                 p.seeking = null;
@@ -258,6 +288,7 @@ pub const Player = struct {
         if (p.song) |*s| s.deinit(p.alloc);
         p.stream = null;
         p.song = null;
+        p.source_info = null;
         p.track = null;
         p.position = 0;
         p.paused = false;
@@ -821,6 +852,27 @@ test "24-bit WAV and FLAC preserve source PCM in PulseAudio packets across seeks
     }
 }
 
+test "playback reports the bitrate of encoded audio across track changes" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var p: Player = .{ .alloc = t.allocator, .io = t.io, .dir = tmp.dir, .settings = .{ .path = "" } };
+    defer p.stop();
+    inline for (.{
+        .{ "mono.mp3", SourceInfo{ .format = .MP3, .kbps = 24 } },
+        .{ "stereo.mp3", SourceInfo{ .format = .MP3, .kbps = 103 } }, // Variable bitrate, with a Xing header.
+        .{ "mono24.wav", SourceInfo{ .format = .WAV, .kbps = 1152 } },
+        .{ "stereo24.wav", SourceInfo{ .format = .WAV, .kbps = 3072 } }, // 24 valid bits stored in 32.
+        .{ "stereo.flac", SourceInfo{ .format = .FLAC, .kbps = 303 } },
+    }, 0..) |clip, i| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = clip[0], .data = @embedFile("fixtures/" ++ clip[0]) });
+        try p.play(i, clip[0]);
+        try t.expect(p.source_info == null);
+        try p.finishJob(false);
+        try t.expectEqual(clip[1], p.source_info.?);
+    }
+}
+
 test "replacing background loads and seeks preserves the selected track and samples" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
@@ -844,6 +896,7 @@ test "replacing background loads and seeks preserves the selected track and samp
     const length = player.timeline().?.length;
     try player.seek(length - 1);
     try t.expect(player.song == null and player.timeline().?.length == length);
+    try t.expectEqual(SourceInfo{ .format = .FLAC, .kbps = 940 }, player.source_info.?);
     try player.toggle();
     try player.seek(1);
     try t.expect(player.canceling != null);
@@ -857,4 +910,5 @@ test "replacing background loads and seeks preserves the selected track and samp
     try player.seek(length - 1);
     player.stop();
     try t.expect(player.timeline() == null and player.jobFd() == -1);
+    try t.expect(player.source_info == null);
 }

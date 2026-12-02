@@ -34,6 +34,8 @@ ampz reads ID3v1 and ID3v2 tags from MP3 files and Vorbis comments from native F
 
 Search narrows the current artist and album selection as you type. Words can match different fields in any order. For example, `quartet live` can match “City Quartet” in the artist field and “Live Sessions” in the album field. Search also covers titles and relative paths. ASCII letters match regardless of case.
 
+The current file’s format and bitrate appear below the progress bar, opposite the playback clock. MP3 and FLAC show the average across encoded audio frames in kbps. WAV shows the stored PCM bitrate.
+
 | Action | Control |
 | --- | --- |
 | Search | Ctrl+F or / |
