@@ -71,6 +71,7 @@ pub fn main(init: std.process.Init) !void {
     try ui.run(init, &display, tracks, folder, &player);
 }
 test {
+    _ = @import("parser_fuzz.zig");
     _ = @import("config.zig");
     _ = @import("mp3.zig");
     _ = @import("library.zig");

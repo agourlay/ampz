@@ -1,0 +1,39 @@
+name: Parser fuzzing
+
+on: pull_request
+
+concurrency:
+  group: parser-fuzz-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [wav, mp3-decoder, mp3-file]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: xyzzylabs/setup-zig@c0fdcf100ed8a4e5619d2bf55fae0bf0dab9ba0a # v1.0.7
+        with:
+          version: 0.17.1
+      - name: Run bounded campaign
+        env:
+          FUZZ_TIMEOUT: 25m
+        run: bash scripts/fuzz.sh "${{ matrix.target }}" 10000
+      - name: Preserve failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fuzz-${{ matrix.target }}-${{ github.run_attempt }}
+          include-hidden-files: true
+          path: |
+            .zig-cache/fuzz-reports/*.log
+            .zig-cache/f/crash
+            .zig-cache/f/in*
+          retention-days: 14

@@ -59,7 +59,7 @@ const Mp3Song = struct {
         alloc.free(s.data);
         alloc.free(s.frames);
     }
-    fn prime(s: *const Mp3Song, frame: usize, d: *mp3.Decoder, buf: *[2304]i16) !void {
+    pub fn prime(s: *const Mp3Song, frame: usize, d: *mp3.Decoder, buf: *[2304]i16) !void {
         d.* = .{};
         // Two complete frames rebuild the hybrid overlap and synthesis history.
         const first = frame -| 2;
@@ -77,7 +77,7 @@ const Mp3Song = struct {
         @memmove(d.reservoir[0..d.available], d.reservoir[remaining..]);
         for (first..frame) |i| try s.decode(i, d, buf);
     }
-    fn decode(s: *const Mp3Song, i: usize, d: *mp3.Decoder, buf: *[2304]i16) !void {
+    pub fn decode(s: *const Mp3Song, i: usize, d: *mp3.Decoder, buf: *[2304]i16) !void {
         const bytes = s.data[s.frames[i]..];
         const h = mp3.Header.parse(bytes).?;
         _ = try d.decode(h, bytes[0..h.size], buf);

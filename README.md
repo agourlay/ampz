@@ -70,6 +70,38 @@ zig build
 zig build test
 ```
 
+## Fuzzing
+
+`zig build test` runs the seed corpus and PCM regression checks offline. To run a bounded, coverage-guided campaign locally, choose a target and an iteration budget.
+
+| Target | What it checks |
+| --- | --- |
+| `wav` | Opens ordinary and extensible 16-bit PCM files, including mono, stereo, explicit speaker assignments, and odd-sized metadata chunks. Compares full and out-of-order reads with known samples and checks errors at frame boundaries. |
+| `mp3-decoder` | Starts from six MP3 fixtures, checks that the frame scanner advances within the input, and decodes up to 16 consecutive frames with the same decoder to exercise the bit reservoir. |
+| `mp3-file` | Scans tags, loads tracks, and checks frame offsets and trimmed duration. For tagged variants of the mono and stereo reference clips, compares decoding after a seek with sequential decoding and saved FFmpeg PCM. |
+
+```sh
+bash scripts/fuzz.sh wav 10000
+bash scripts/fuzz.sh mp3-decoder 10000
+bash scripts/fuzz.sh mp3-file 10000
+```
+
+CI runs 10,000 iterations per target on every pull request. A newer run on the same pull request cancels the previous one.
+
+The runner defaults to 10,000 iterations and a 15-minute timeout per target. Set `FUZZ_TIMEOUT` to change the timeout. Each input is limited to 16 KiB. Reports are written to `.zig-cache/fuzz-reports/<target>.log`. The ordinary test suite also compares every trimmed sample of the two MP3 reference clips with FFmpeg output, allowing a difference of one signed 16-bit PCM unit, and checks allocation cleanup during MP3 loading.
+
+The reference files were verified with FFmpeg 8.0.1. From the repository root, this command regenerates the mono reference. Substitute `stereo` in both paths for the stereo clip.
+
+```sh
+ffmpeg -v error -i src/fixtures/mono.mp3 -f s16le - > src/fixtures/mono.s16le
+```
+
+To replay a saved input once, use the exact test name from its report and the input path printed by Zig. This example selects the WAV reader.
+
+```sh
+zig build test -Dtest-filter='fuzz WAV reader' -Dfuzz-replay=.zig-cache/f/crash
+```
+
 ## Credits
 
 Thanks to [Quod Libet](https://quodlibet.readthedocs.io/) for the browser design, [Zig](https://ziglang.org/) for the toolchain, and [X.Org](https://www.x.org/), [PulseAudio](https://www.freedesktop.org/wiki/Software/PulseAudio/), and [PipeWire](https://pipewire.org/) for the desktop and audio services.
