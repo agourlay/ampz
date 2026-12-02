@@ -4,7 +4,7 @@ const std = @import("std");
 const Format = struct {
     rate: u32,
     channels: usize,
-    depth: usize,
+    depth: u6,
     min_block: usize,
     max_block: usize,
 };
@@ -166,7 +166,9 @@ fn subframe(b: *Bits, samples: []i32, depth: u6) !void {
             const param_bits: u6 = @intCast(4 + method);
             const partitions = @as(usize, 1) << @intCast(try b.read(4));
             const per = samples.len / partitions;
-            if (samples.len % partitions != 0 or per <= order) return error.InvalidFlac;
+            // FFmpeg can use an empty first residual partition when all its
+            // samples are warm-ups. Its Rice parameter is still present.
+            if (samples.len % partitions != 0 or per < order) return error.InvalidFlac;
             const limit = @as(i64, 1) << @intCast(width - 1);
             var i: usize = order;
             for (0..partitions) |p| {
@@ -200,8 +202,13 @@ fn decode(data: []const u8, format: Format, scratch: []i32) !Frame {
         1, 8...10 => 2,
         else => return error.InvalidFlac,
     };
-    const depth = (data[3] >> 1) & 7;
-    if (channels != format.channels or (depth != 0 and depth != 4)) return error.InvalidFlac;
+    const depth: u6 = switch ((data[3] >> 1) & 7) {
+        0 => format.depth,
+        4 => 16,
+        6 => 24,
+        else => return error.InvalidFlac,
+    };
+    if (channels != format.channels or depth != format.depth) return error.InvalidFlac;
     var b: Bits = .{ .data = data, .pos = 4 };
     const number = try codedNumber(&b);
     const variable = data[1] & 1 != 0;
@@ -229,11 +236,12 @@ fn decode(data: []const u8, format: Format, scratch: []i32) !Frame {
     if (rate != format.rate or try b.read(8) != crc8) return error.InvalidFlac;
     for (0..channels) |ch| {
         const side = if (assignment == 9) ch == 0 else assignment >= 8 and ch == 1;
-        try subframe(&b, scratch[ch * count ..][0..count], if (side) 17 else 16);
+        try subframe(&b, scratch[ch * count ..][0..count], depth + @intFromBool(side));
     }
     if (try b.read(b.left) != 0) return error.InvalidFlac;
     const crc16 = std.hash.crc.@"CRC-16/UMTS".hash(data[0..b.pos]);
     if (try b.read(16) != crc16) return error.InvalidFlac;
+    const limit = @as(i32, 1) << @intCast(depth - 1);
     if (assignment >= 8) for (scratch[0..count], scratch[count..][0..count]) |*left, *right| {
         switch (assignment) {
             8 => right.* = left.* - right.*,
@@ -246,7 +254,7 @@ fn decode(data: []const u8, format: Format, scratch: []i32) !Frame {
             },
             else => unreachable,
         }
-        if (std.math.cast(i16, left.*) == null or std.math.cast(i16, right.*) == null) return error.InvalidFlac;
+        if (left.* < -limit or left.* >= limit or right.* < -limit or right.* >= limit) return error.InvalidFlac;
     };
     return .{ .size = b.pos, .count = count, .variable = variable, .number = number };
 }
@@ -325,7 +333,7 @@ pub const Flac = struct {
         defer file.close(io);
         const size = (try file.stat(io)).size;
         const meta = try Metadata.read(io, file, size);
-        if (meta.format.channels > 2 or meta.format.depth != 16) return error.UnsupportedFlacFormat;
+        if (meta.format.channels > 2 or (meta.format.depth != 16 and meta.format.depth != 24)) return error.UnsupportedFlacFormat;
         if (size <= meta.audio) return error.InvalidFlac;
         var buffer: [8192]u8 = undefined;
         var comments = try Comments.init(meta, io, file, &buffer);
@@ -416,7 +424,7 @@ pub const Flac = struct {
         return e;
     }
 
-    pub fn read(s: *Flac, position: usize, out: []i16) !void {
+    pub fn read(s: *Flac, position: usize, out: []i32) !void {
         const ch = s.format.channels;
         if (out.len % ch != 0 or position > s.length or out.len / ch > s.length - position) return error.InvalidFrameRange;
         var written: usize = 0;
@@ -427,7 +435,7 @@ pub const Flac = struct {
             const n = @min((out.len - written) / ch, e.count - offset);
             for (0..ch) |c| {
                 for (s.scratch[c * e.count + offset ..][0..n], 0..) |sample, i|
-                    out[written + i * ch + c] = @intCast(sample);
+                    out[written + i * ch + c] = sample;
             }
             written += n * ch;
         }
@@ -456,8 +464,8 @@ test "FLAC rejects unsupported STREAMINFO, incomplete metadata and damaged frame
     try tmp.dir.writeFile(t.io, .{ .sub_path = "clip.flac", .data = &bytes });
     var track = try Flac.open(t.allocator, t.io, tmp.dir, "clip.flac");
     defer track.deinit();
-    var first: [1]i16 = undefined;
-    var result: [1]i16 = undefined;
+    var first: [1]i32 = undefined;
+    var result: [1]i32 = undefined;
     try track.read(0, &first);
     try t.expectError(error.InvalidFlac, track.read(track.length - 1, &result));
     try track.read(0, &result);
@@ -494,9 +502,18 @@ test "legacy variable-block FLAC indexes sample offsets with a clear strategy bi
     var track = try Flac.open(t.allocator, t.io, tmp.dir, "legacy.flac");
     defer track.deinit();
     try t.expectEqual(53, track.length);
-    var samples: [2]i16 = undefined;
+    var samples: [2]i32 = undefined;
     try track.read(47, &samples);
-    try t.expectEqualSlices(i16, &.{ -222, 333 }, &samples);
+    try t.expectEqualSlices(i32, &.{ -222, 333 }, &samples);
     try track.read(15, &samples);
-    try t.expectEqualSlices(i16, &.{ 111, -222 }, &samples);
+    try t.expectEqualSlices(i32, &.{ 111, -222 }, &samples);
+}
+
+test "24-bit predictor can fill the first Rice partition with warm-ups" {
+    // First-order prediction, four single-sample partitions. The first
+    // partition has a Rice parameter and zero residuals. The rest store -1, 0, 0.
+    var bits: Bits = .{ .data = "\x12\x12\x34\x57\x09\xc1\x18\x20" };
+    var samples: [4]i32 = undefined;
+    try subframe(&bits, &samples, 24);
+    try std.testing.expectEqualSlices(i32, &.{ 0x123457, 0x123456, 0x123456, 0x123456 }, &samples);
 }

@@ -3,6 +3,18 @@ const std = @import("std");
 const socket = @import("socket.zig");
 const control = std.math.maxInt(u32);
 const Command = enum(u32) { failure = 0, reply = 2, create = 3, auth = 8, name = 9, drain = 12, cork = 41, request = 61, killed = 64, _ };
+pub const SampleFormat = enum(u8) {
+    s16le = 3,
+    float32le = 5,
+
+    pub fn bytesPerSample(f: SampleFormat) usize {
+        return switch (f) {
+            .s16le => 2,
+            .float32le => 4,
+        };
+    }
+};
+
 const Packet = struct {
     buf: [1024]u8 = undefined,
     len: usize = 0,
@@ -136,7 +148,7 @@ pub const Stream = struct {
     finished: bool = false,
     drain_tag: ?u32 = null,
     sequence: u32 = 4,
-    pub fn open(settings: *const Settings, rate: u32, channels: usize, speaker_mask: u18) !Stream {
+    pub fn open(settings: *const Settings, rate: u32, channels: usize, speaker_mask: u18, format: SampleFormat) !Stream {
         const fd = try socket.connect(settings.path);
         errdefer socket.close(fd);
         var auth = Packet.init(.auth, 1);
@@ -153,12 +165,12 @@ pub const Stream = struct {
         var create = Packet.init(.create, 3);
         create.string("Music");
         const count: u8 = @intCast(channels);
-        create.bytes(&.{ 'a', 3, count });
-        create.raw(rate); // PA_SAMPLE_S16LE
+        create.bytes(&.{ 'a', @backingInt(format), count });
+        create.raw(rate);
         create.channelMap(count, speaker_mask);
         create.uint(control);
         create.byte('N'); // default sink
-        const chunk = @max(1, rate / 25) * count * 2;
+        const chunk = @max(1, rate / 25) * count * @as(u32, @intCast(format.bytesPerSample()));
         create.uint(chunk * 8);
         create.byte('0');
         create.uint(chunk * 4);

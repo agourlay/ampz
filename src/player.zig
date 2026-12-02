@@ -107,6 +107,12 @@ pub const Song = union(enum) {
             inline else => |track| track.format.rate,
         };
     }
+    fn outputFormat(s: *const Song) pulse.SampleFormat {
+        return switch (s.*) {
+            .mp3 => .s16le,
+            inline .wav, .flac => |track| if (track.format.depth == 24) .float32le else .s16le,
+        };
+    }
     fn channels(s: *const Song) usize {
         return switch (s.*) {
             inline else => |track| track.format.channels,
@@ -165,7 +171,7 @@ pub const Player = struct {
             .flac => |track| track.speaker_mask,
             .mp3 => 0,
         };
-        p.stream = try pulse.Stream.open(&p.settings, song.rate(), song.channels(), speaker_mask);
+        p.stream = try pulse.Stream.open(&p.settings, song.rate(), song.channels(), speaker_mask, song.outputFormat());
         if (p.paused) try p.stream.?.pause(true);
     }
     pub fn toggle(p: *Player) !void {
@@ -179,13 +185,16 @@ pub const Player = struct {
         const s = if (p.stream) |*stream| stream else return;
         if (p.paused or s.drain_tag != null) return;
         const ch = song.channels();
-        while (s.credit >= ch * 2 and p.position < song.length()) {
-            const n = @min(s.credit / (2 * ch), song.length() - p.position, p.buffer.len / ch);
-            const raw = switch (song.*) {
+        const format = song.outputFormat();
+        const frame_bytes = ch * format.bytesPerSample();
+        var pcm: [2304]i32 = undefined;
+        while (s.credit >= frame_bytes and p.position < song.length()) {
+            const n = @min(s.credit / frame_bytes, song.length() - p.position, p.buffer.len / ch);
+            const count = switch (song.*) {
                 inline .wav, .flac => |*track| blk: {
-                    const samples = p.buffer[0 .. n * ch];
+                    const samples = pcm[0 .. n * ch];
                     try track.read(p.position, samples);
-                    break :blk samples;
+                    break :blk samples.len;
                 },
                 .mp3 => |track| blk: {
                     const per = track.format.samples();
@@ -196,16 +205,29 @@ pub const Player = struct {
                         p.decoded_frame = i;
                     }
                     const offset = pos % per;
-                    break :blk p.buffer[offset * ch ..][0 .. @min(n, per - offset) * ch];
+                    const samples = p.buffer[offset * ch ..][0 .. @min(n, per - offset) * ch];
+                    for (samples, pcm[0..samples.len]) |sample, *dest| dest.* = sample;
+                    break :blk samples.len;
                 },
             };
-            var bytes: [4608]u8 = undefined;
-            for (raw, 0..) |sample, k| {
-                const scaled = @divTrunc(@as(i32, sample) * @as(i32, @intCast(p.volume)), 100);
-                std.mem.writeInt(i16, bytes[k * 2 ..][0..2], @intCast(scaled), .little);
+            var bytes: [pcm.len * 4]u8 = undefined;
+            switch (format) {
+                .s16le => for (pcm[0..count], 0..) |sample, i| {
+                    const scaled = @divTrunc(sample * @as(i32, @intCast(p.volume)), 100);
+                    std.mem.writeInt(i16, bytes[i * 2 ..][0..2], @intCast(scaled), .little);
+                },
+                .float32le => {
+                    // Protocol v8 supports float PCM. Every signed 24-bit sample
+                    // divided by 2^23 is exactly representable at unity gain.
+                    const gain = @as(f64, @floatFromInt(p.volume)) / (100.0 * 8388608.0);
+                    for (pcm[0..count], 0..) |sample, i| {
+                        const scaled: f32 = @floatCast(@as(f64, @floatFromInt(sample)) * gain);
+                        std.mem.writeInt(u32, bytes[i * 4 ..][0..4], @bitCast(scaled), .little);
+                    }
+                },
             }
-            try s.write(bytes[0 .. raw.len * 2]);
-            p.position += raw.len / ch;
+            try s.write(bytes[0 .. count * format.bytesPerSample()]);
+            p.position += count / ch;
         }
         if (p.position == song.length()) try s.drain();
     }
@@ -500,7 +522,7 @@ test "FLAC library, duration and sample-exact reads across frames and seeks" {
         try t.expectEqual(ch, song.channels());
         try t.expectEqual(rate, song.rate());
         try t.expectEqual(length, song.length());
-        var buf: [634]i16 = undefined;
+        var buf: [634]i32 = undefined;
         var pos: usize = 0;
         while (pos < length) {
             const count = @min(317, length - pos);
@@ -535,20 +557,20 @@ test "variable FLAC with unknown duration, speaker assignments and repeated arti
     const song = &player.song.?;
     try t.expectEqual(49, song.length());
     try t.expectEqual(0x30, song.flac.speaker_mask);
-    var out: [98]i16 = undefined;
+    var out: [98]i32 = undefined;
     try song.flac.read(0, &out);
     // Left/side ramp with escaped zero-width residuals, then side/right
     // with wasted bits and a 5-bit Rice escape, then independent constants.
     for (0..16) |i| {
         const left: i16 = -32760 + @as(i16, @intCast(4 * i));
-        try t.expectEqualSlices(i16, &.{ left, left - 8 }, out[2 * i ..][0..2]);
+        try t.expectEqualSlices(i32, &.{ left, left - 8 }, out[2 * i ..][0..2]);
     }
     for (0..32) |i| {
         const amplitude: i16 = 32766 - @as(i16, @intCast(2 * i));
         const left = if (i % 2 == 0) amplitude else -amplitude;
-        try t.expectEqualSlices(i16, &.{ left, -left }, out[32 + 2 * i ..][0..2]);
+        try t.expectEqualSlices(i32, &.{ left, -left }, out[32 + 2 * i ..][0..2]);
     }
-    try t.expectEqualSlices(i16, &.{ -32768, 32767 }, out[96..]);
+    try t.expectEqualSlices(i32, &.{ -32768, 32767 }, out[96..]);
 
     const socket = @import("socket.zig");
     const fds = try @import("test_socket.zig").pair();
@@ -592,4 +614,62 @@ test "long FLAC title and padded speaker mask survive library scanning and playb
     var song = try Song.load(t.allocator, t.io, tmp.dir, "long.flac");
     defer song.deinit(t.allocator);
     try t.expectEqual(0x30, song.flac.speaker_mask);
+}
+
+test "24-bit WAV and FLAC preserve source PCM in PulseAudio packets across seeks and volume changes" {
+    const t = std.testing;
+    const socket = @import("socket.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]struct { name: []const u8, data: []const u8, channels: usize }{
+        .{ .name = "mono.wav", .data = @embedFile("fixtures/mono24.wav"), .channels = 1 },
+        .{ .name = "mono.flac", .data = @embedFile("fixtures/mono24.flac"), .channels = 1 },
+        .{ .name = "stereo.wav", .data = @embedFile("fixtures/stereo24.wav"), .channels = 2 },
+        .{ .name = "stereo.flac", .data = @embedFile("fixtures/stereo24.flac"), .channels = 2 },
+    }) |clip| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = clip.name, .data = clip.data });
+        var p: Player = .{ .alloc = t.allocator, .io = t.io, .dir = tmp.dir, .settings = .{ .path = "" } };
+        defer p.stop();
+        p.song = try Song.load(p.alloc, t.io, tmp.dir, clip.name);
+        try t.expectEqual(pulse.SampleFormat.float32le, p.song.?.outputFormat());
+        try t.expectEqual(321, p.song.?.length());
+        try t.expectEqual(48000, p.song.?.rate());
+        try t.expectEqual(clip.channels, p.song.?.channels());
+        const fds = try @import("test_socket.zig").pair();
+        defer socket.close(fds[1]);
+        const frame_bytes = 4 * clip.channels;
+        p.stream = .{ .fd = fds[0], .channel = 7, .credit = frame_bytes - 1 };
+        try p.pump();
+        try t.expectEqual(0, p.position);
+        for ([_]struct { start: usize, frames: usize, volume: usize }{
+            .{ .start = 63, .frames = 71, .volume = 50 },
+            .{ .start = 0, .frames = 321, .volume = 100 },
+        }) |part| {
+            p.position = part.start;
+            p.volume = part.volume;
+            p.stream.?.credit += part.frames * frame_bytes;
+            try p.pump();
+            try t.expectEqual(part.start + part.frames, p.position);
+            try t.expectEqual(frame_bytes - 1, p.stream.?.credit);
+            var header: [20]u8 = undefined;
+            try socket.read(fds[1], &header);
+            try t.expectEqual(part.frames * frame_bytes, std.mem.readInt(u32, header[0..4], .big));
+            var payload: [321 * 8]u8 = undefined;
+            try socket.read(fds[1], payload[0 .. part.frames * frame_bytes]);
+            // The source starts with both extrema and single-LSB values,
+            // followed by a ramp. The stereo right channel is the complement.
+            const edges = [_]i32{ -8388608, 8388607, -1, 1, 0, 255, -257, 65537 };
+            for (0..part.frames) |i| {
+                const frame = i + part.start;
+                const left = if (frame < edges.len) edges[frame] else @as(i32, @intCast((frame * 65537 + 19) % 16777216)) - 8388608;
+                for (0..clip.channels) |ch| {
+                    const offset = (i * clip.channels + ch) * 4;
+                    const value: f32 = @bitCast(std.mem.readInt(u32, payload[offset..][0..4], .little));
+                    const sample: f32 = @floatFromInt(if (ch == 0) left else ~left);
+                    try t.expectEqual(sample, value * (if (part.volume == 100) @as(f32, 8388608) else @as(f32, 16777216)));
+                }
+            }
+        }
+        try t.expect(p.stream.?.drain_tag != null);
+    }
 }

@@ -4,13 +4,16 @@ const Format = struct {
     rate: u32,
     channels: usize,
     speaker_mask: u18,
+    depth: u16,
+    container_bytes: usize,
 
     fn parse(bytes: []const u8, chunk_size: u32) !Format {
         if (bytes.len < 16) return error.InvalidWav;
         const channels = std.mem.readInt(u16, bytes[2..4], .little);
         const rate = std.mem.readInt(u32, bytes[4..8], .little);
         const bits = std.mem.readInt(u16, bytes[14..16], .little);
-        if ((channels != 1 and channels != 2) or bits != 16) return error.UnsupportedWavFormat;
+        if (channels != 1 and channels != 2) return error.UnsupportedWavFormat;
+        var depth = bits;
         var speaker_mask: u18 = 0;
         switch (std.mem.readInt(u16, bytes[0..2], .little)) {
             1 => {}, // WAVE_FORMAT_PCM
@@ -19,17 +22,19 @@ const Format = struct {
                 const extra = std.mem.readInt(u16, bytes[16..18], .little);
                 if (extra < 22 or extra > chunk_size - 18) return error.InvalidWav;
                 const pcm_guid = "\x01\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71";
-                if (!std.mem.eql(u8, bytes[24..40], pcm_guid) or
-                    std.mem.readInt(u16, bytes[18..20], .little) != 16) return error.UnsupportedWavFormat;
+                if (!std.mem.eql(u8, bytes[24..40], pcm_guid)) return error.UnsupportedWavFormat;
+                depth = std.mem.readInt(u16, bytes[18..20], .little);
                 speaker_mask = std.math.cast(u18, std.mem.readInt(u32, bytes[20..24], .little)) orelse return error.UnsupportedWavFormat;
                 if (speaker_mask != 0 and @popCount(speaker_mask) != channels) return error.InvalidWav;
             },
             else => return error.UnsupportedWavFormat,
         }
+        if (!((depth == 16 and bits == 16) or (depth == 24 and (bits == 24 or bits == 32)))) return error.UnsupportedWavFormat;
+        const container_bytes = bits / 8;
         const alignment = std.mem.readInt(u16, bytes[12..14], .little);
         const byte_rate = std.mem.readInt(u32, bytes[8..12], .little);
-        if (rate == 0 or alignment != channels * 2 or byte_rate != @as(u64, rate) * alignment) return error.InvalidWav;
-        return .{ .rate = rate, .channels = channels, .speaker_mask = speaker_mask };
+        if (rate == 0 or alignment != channels * container_bytes or byte_rate != @as(u64, rate) * alignment) return error.InvalidWav;
+        return .{ .rate = rate, .channels = channels, .speaker_mask = speaker_mask, .depth = depth, .container_bytes = container_bytes };
     }
 };
 
@@ -58,15 +63,18 @@ pub const Wav = struct {
             if (end - pos < chunk.len or try file.readPositionalAll(io, chunk, pos) != chunk.len) return error.InvalidWav;
             pos += chunk.len;
             const size = std.mem.readInt(u32, chunk[4..8], .little);
-            const padded = @as(u64, size) + (size & 1);
-            if (padded > end - pos) return error.InvalidWav;
+            const is_data = std.mem.eql(u8, chunk[0..4], "data");
+            const remaining = end - pos;
+            // Python's wave writer can omit alignment after the final audio byte.
+            const padded = if (is_data and size == remaining) size else @as(u64, size) + (size & 1);
+            if (padded > remaining) return error.InvalidWav;
             if (std.mem.eql(u8, chunk[0..4], "fmt ")) {
                 if (format != null) return error.InvalidWav;
                 var buf: [40]u8 = undefined;
                 const bytes = buf[0..@min(size, buf.len)];
                 if (try file.readPositionalAll(io, bytes, pos) != bytes.len) return error.InvalidWav;
                 format = try Format.parse(bytes, size);
-            } else if (std.mem.eql(u8, chunk[0..4], "data")) {
+            } else if (is_data) {
                 if (data_start != null) return error.InvalidWav;
                 data_start = pos;
                 data_size = size;
@@ -75,7 +83,7 @@ pub const Wav = struct {
         }
         const fmt = format orelse return error.InvalidWav;
         const start = data_start orelse return error.InvalidWav;
-        const alignment = 2 * fmt.channels;
+        const alignment = fmt.container_bytes * fmt.channels;
         if (data_size % alignment != 0) return error.InvalidWav;
         if (data_size == 0) return error.EmptyTrack;
         return .{ .file = file, .io = io, .format = fmt, .data_start = start, .length = data_size / alignment };
@@ -85,13 +93,26 @@ pub const Wav = struct {
         w.file.close(w.io);
     }
 
-    pub fn read(w: *const Wav, position: usize, samples: []i16) !void {
+    pub fn read(w: *const Wav, position: usize, samples: []i32) !void {
         const channels = w.format.channels;
         if (samples.len % channels != 0 or position > w.length or samples.len / channels > w.length - position) return error.InvalidFrameRange;
-        const offset = w.data_start + position * channels * 2;
-        const bytes = std.mem.sliceAsBytes(samples);
+        const width = w.format.container_bytes;
+        const offset = w.data_start + position * channels * width;
+        const bytes = std.mem.sliceAsBytes(samples)[0 .. samples.len * width];
         if (try w.file.readPositionalAll(w.io, bytes, offset) != bytes.len) return error.InvalidWav;
-        for (samples) |*sample| sample.* = std.mem.littleToNative(i16, sample.*);
+        // Expand in place from the end so each packed sample is read before
+        // a wider output sample can overwrite its bytes.
+        var i = samples.len;
+        while (i > 0) {
+            i -= 1;
+            const source = bytes[i * width ..];
+            samples[i] = switch (width) {
+                2 => std.mem.readInt(i16, source[0..2], .little),
+                3 => std.mem.readInt(i24, source[0..3], .little),
+                4 => std.mem.readInt(i32, source[0..4], .little) >> 8,
+                else => unreachable,
+            };
+        }
     }
 };
 
@@ -110,12 +131,32 @@ test "extensible front-left mono PCM reads individual samples at their frame pos
     try std.testing.expectEqual(1, wav.format.channels);
     try std.testing.expectEqual(1, wav.format.speaker_mask);
     try std.testing.expectEqual(2, wav.length);
-    var sample: [1]i16 = undefined;
+    var sample: [1]i32 = undefined;
     try wav.read(1, &sample);
     try std.testing.expectEqual(32767, sample[0]);
     try wav.read(0, &sample);
     try std.testing.expectEqual(-32768, sample[0]);
     try std.testing.expectError(error.InvalidFrameRange, wav.read(2, &sample));
+}
+
+test "packed 24-bit mono accepts an unpadded final data chunk with complete samples" {
+    const io = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const file = "RIFF\x2d\x00\x00\x00WAVEfmt \x10\x00\x00\x00" ++
+        "\x01\x00\x01\x00\x80\xbb\x00\x00\x80\x32\x02\x00\x03\x00\x18\x00" ++
+        "data\x09\x00\x00\x00\x00\x00\x80\xff\xff\xff\xff\xff\x7f";
+    try dir.dir.writeFile(io, .{ .sub_path = "odd.wav", .data = file });
+    const wav = try Wav.open(io, dir.dir, "odd.wav");
+    defer wav.close();
+    var samples: [3]i32 = undefined;
+    try wav.read(0, &samples);
+    try std.testing.expectEqualSlices(i32, &.{ -8388608, -1, 8388607 }, &samples);
+
+    var truncated = file[0 .. file.len - 1].*;
+    truncated[4] -= 1; // RIFF ends at EOF, but the data chunk still declares nine bytes.
+    try dir.dir.writeFile(io, .{ .sub_path = "truncated.wav", .data = &truncated });
+    try std.testing.expectError(error.InvalidWav, Wav.open(io, dir.dir, "truncated.wav"));
 }
 
 test "reject unsupported encodings, incomplete chunks and partial sample frames" {
@@ -132,7 +173,7 @@ test "reject unsupported encodings, incomplete chunks and partial sample frames"
         .{ .offset = 20, .byte = 3, .err = error.UnsupportedWavFormat }, // IEEE float
         .{ .offset = 22, .byte = 6, .err = error.UnsupportedWavFormat },
         .{ .offset = 32, .byte = 2, .err = error.InvalidWav }, // wrong block alignment
-        .{ .offset = 34, .byte = 24, .err = error.UnsupportedWavFormat },
+        .{ .offset = 34, .byte = 24, .err = error.InvalidWav },
         .{ .offset = 36, .byte = 'J', .err = error.InvalidWav }, // missing data
         .{ .offset = 40, .byte = 3, .err = error.InvalidWav }, // partial stereo frame
     }) |case| {

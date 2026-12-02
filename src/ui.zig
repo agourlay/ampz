@@ -177,9 +177,9 @@ const App = struct {
             error.NoLayerIIIFrames => "No supported MP3 frames in this file",
             error.UnsupportedFlacChannelMask => "Unsupported FLAC speaker assignment",
             error.InvalidFlac => "Invalid or incomplete FLAC file",
-            error.UnsupportedFlacFormat => "Unsupported FLAC format (requires 16-bit mono or stereo)",
+            error.UnsupportedFlacFormat => "Unsupported FLAC format (requires 16- or 24-bit mono or stereo)",
             error.InvalidWav => "Invalid or incomplete WAV file",
-            error.UnsupportedWavFormat => "WAV playback requires 16-bit mono or stereo PCM",
+            error.UnsupportedWavFormat => "WAV playback requires 16- or 24-bit mono or stereo PCM",
             error.FileNotFound => "Track file is missing",
             else => @errorName(err),
         };

@@ -46,9 +46,9 @@ Search narrows the current artist and album selection as you type. Words can mat
 | Seek | Click the progress bar or press Left or Right to skip five seconds |
 | Quit | Q or Escape outside search |
 
-Native FLAC playback supports 16-bit mono and stereo recordings, including fixed and variable block sizes. Files with an explicit speaker mask must assign a speaker to each channel. The decoder checks frame checksums and keeps the compressed audio and one decoded block in memory. The first seek into a new part of a track indexes the intervening frames.
+Native FLAC playback supports 16-bit and 24-bit mono and stereo recordings, including fixed and variable block sizes. Files with an explicit speaker mask must assign a speaker to each channel. The decoder checks frame checksums and keeps the compressed audio and one decoded block in memory. The first seek into a new part of a track indexes the intervening frames.
 
-WAV playback supports 16-bit little-endian PCM in mono or stereo, including extensible PCM headers.
+WAV playback supports 16-bit and 24-bit little-endian PCM in mono or stereo, including extensible headers with 24 valid bits in a 32-bit container. For 24-bit WAV and FLAC, ampz sends 32-bit floating-point PCM to PulseAudio. At full volume, this preserves every source sample exactly.
 
 The MP3 decoder supports mono and stereo MPEG-1, MPEG-2, and MPEG-2.5 Layer III at indexed constant or variable bitrates. Free-format MP3s are unsupported.
 
@@ -79,7 +79,7 @@ zig build test
 | Target | What it checks |
 | --- | --- |
 | `flac` | Opens fixed- and variable-block FLAC seeds, reads at the beginning, middle, and end, and checks that seeking back reproduces the first sample. Regression tests compare the mono and stereo reference clips sample for sample with their source PCM. |
-| `wav` | Opens ordinary and extensible 16-bit PCM files, including mono, stereo, explicit speaker assignments, and odd-sized metadata chunks. Compares full and out-of-order reads with known samples and checks errors at frame boundaries. |
+| `wav` | Opens ordinary and extensible 16-bit and 24-bit PCM files, including mono, stereo, explicit speaker assignments, and odd-sized metadata chunks. Compares full and out-of-order reads with known samples and checks errors at frame boundaries. |
 | `mp3-decoder` | Starts from six MP3 fixtures, checks that the frame scanner advances within the input, and decodes up to 16 consecutive frames with the same decoder to exercise the bit reservoir. |
 | `mp3-file` | Scans tags, loads tracks, and checks frame offsets and trimmed duration. For tagged variants of the mono and stereo reference clips, compares decoding after a seek with sequential decoding and saved FFmpeg PCM. |
 

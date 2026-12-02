@@ -61,15 +61,16 @@ test "fuzz WAV reader" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try runFuzz(tmp.dir, fuzzWav, .{ .corpus = &.{
-        seed(@embedFile("fixtures/mono.wav")), seed(@embedFile("fixtures/stereo-extensible.wav")),
-        seed(&.{ 3, 4, 4, 1, 0, 7 }),          seed(&.{ 2, 0, 0x80 }),
+        seed(@embedFile("fixtures/mono.wav")),   seed(@embedFile("fixtures/stereo-extensible.wav")),
+        seed(@embedFile("fixtures/mono24.wav")), seed(@embedFile("fixtures/stereo24.wav")),
+        seed(&.{ 3, 4, 4, 1, 0, 7 }),            seed(&.{ 2, 0, 0x80 }),
     } });
 }
 
 test "WAV corpus files open with their expected channels and samples" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const expected = [_]i16{ -30000, 20000, -2, 299 };
+    const expected = [_]i32{ -30000, 20000, -2, 299 };
     const files = .{ @embedFile("fixtures/mono.wav"), @embedFile("fixtures/stereo-extensible.wav") };
     inline for (files, .{ 1, 2 }, .{ 0, 0x30 }) |bytes, channels, mask| {
         try tmp.dir.writeFile(testing.io, .{ .sub_path = "audio.wav", .data = bytes });
@@ -79,9 +80,9 @@ test "WAV corpus files open with their expected channels and samples" {
         try testing.expectEqual(channels, wav.format.channels);
         try testing.expectEqual(mask, wav.format.speaker_mask);
         try testing.expectEqual(expected.len / channels, wav.length);
-        var actual: [expected.len]i16 = undefined;
+        var actual: [expected.len]i32 = undefined;
         try wav.read(0, &actual);
-        try testing.expectEqualSlices(i16, &expected, &actual);
+        try testing.expectEqualSlices(i32, &expected, &actual);
     }
 }
 
@@ -91,7 +92,7 @@ fn fuzzWav(dir: std.Io.Dir, smith: *testing.Smith) !void {
     try dir.writeFile(testing.io, .{ .sub_path = "audio.wav", .data = bytes });
     if (Wav.open(testing.io, dir, "audio.wav")) |wav| {
         defer wav.close();
-        const width = 2 * wav.format.channels;
+        const width = wav.format.container_bytes * wav.format.channels;
         try testing.expect(wav.data_start <= bytes.len and wav.length <= (bytes.len - wav.data_start) / width);
         const pcm = bytes[@intCast(wav.data_start)..][0 .. wav.length * width];
         try checkWavReads(wav, pcm);
@@ -117,7 +118,9 @@ fn fuzzWav(dir: std.Io.Dir, smith: *testing.Smith) !void {
             mask |= @as(u32, 1) << @intCast((first + distance) % 18);
         }
     }
-    const width = 2 * channels;
+    const depth: u16 = if (flags & 64 == 0) 16 else 24;
+    const container_bits: u16 = if (depth == 24 and extensible and flags & 128 != 0) 32 else depth;
+    const width = container_bits / 8 * channels;
     var pcm: [256]u8 = @splat(0);
     const n = @min(bytes.len, pcm.len);
     @memcpy(pcm[0..n], bytes[0..n]);
@@ -132,9 +135,10 @@ fn fuzzWav(dir: std.Io.Dir, smith: *testing.Smith) !void {
     try w.writeInt(u32, rate, .little);
     try w.writeInt(u32, rate * width, .little);
     try w.writeInt(u16, width, .little);
-    try w.writeInt(u16, 16, .little);
+    try w.writeInt(u16, container_bits, .little);
     if (extensible) {
-        try w.writeAll("\x16\x00\x10\x00");
+        try w.writeInt(u16, 22, .little);
+        try w.writeInt(u16, depth, .little);
         try w.writeInt(u32, mask, .little);
         try w.writeAll("\x01\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71");
     }
@@ -143,6 +147,7 @@ fn fuzzWav(dir: std.Io.Dir, smith: *testing.Smith) !void {
     try w.writeAll("data");
     try w.writeInt(u32, @intCast(payload.len), .little);
     try w.writeAll(payload);
+    if (payload.len % 2 != 0) try w.writeByte(0);
     if (flags & 32 != 0) try w.writeAll(junk);
     std.mem.writeInt(u32, storage[4..8], @intCast(w.end - 8), .little);
     try dir.writeFile(testing.io, .{ .sub_path = "audio.wav", .data = w.buffered() });
@@ -150,6 +155,7 @@ fn fuzzWav(dir: std.Io.Dir, smith: *testing.Smith) !void {
     defer wav.close();
     try testing.expectEqual(channels, wav.format.channels);
     try testing.expectEqual(rate, wav.format.rate);
+    try testing.expectEqual(depth, wav.format.depth);
     try testing.expectEqual(mask, wav.format.speaker_mask);
     try testing.expectEqual(length, wav.length);
     try checkWavReads(wav, payload);
@@ -158,12 +164,18 @@ fn fuzzWav(dir: std.Io.Dir, smith: *testing.Smith) !void {
 fn checkWavReads(wav: Wav, pcm: []const u8) !void {
     try testing.expect(wav.length > 0);
     const ch = wav.format.channels;
-    var buf: [max_input / 2]i16 = undefined;
+    var buf: [max_input / 2]i32 = undefined;
     for ([_]usize{ 0, wav.length - 1, wav.length / 2, 0 }, [_]usize{ wav.length, 1, 1, 1 }) |start, count| {
         const samples = buf[0 .. count * ch];
         try wav.read(start, samples);
         for (samples, start * ch..) |sample, index| {
-            try testing.expectEqual(std.mem.readInt(i16, pcm[2 * index ..][0..2], .little), sample);
+            const width = wav.format.container_bytes;
+            const source = pcm[index * width ..][0..width];
+            const expected: i32 = if (wav.format.depth == 16)
+                std.mem.readInt(i16, source[0..2], .little)
+            else
+                std.mem.readInt(i24, source[width - 3 ..][0..3], .little);
+            try testing.expectEqual(expected, sample);
         }
     }
     try testing.expectError(error.InvalidFrameRange, wav.read(wav.length, buf[0..ch]));
@@ -333,7 +345,7 @@ test "complete gapless MP3 output matches FFmpeg PCM" {
 test "fuzz FLAC reader" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try runFuzz(tmp.dir, fuzzFlac, .{ .corpus = &.{ seed(@embedFile("fixtures/mono.flac")), seed(@embedFile("fixtures/stereo.flac")), seed(@embedFile("fixtures/variable.flac")) } });
+    try runFuzz(tmp.dir, fuzzFlac, .{ .corpus = &.{ seed(@embedFile("fixtures/mono.flac")), seed(@embedFile("fixtures/stereo.flac")), seed(@embedFile("fixtures/variable.flac")), seed(@embedFile("fixtures/mono24.flac")), seed(@embedFile("fixtures/stereo24.flac")) } });
 }
 
 fn fuzzFlac(dir: std.Io.Dir, smith: *testing.Smith) !void {
@@ -347,16 +359,16 @@ fn fuzzFlac(dir: std.Io.Dir, smith: *testing.Smith) !void {
     defer song.deinit(testing.allocator);
     const track = &song.flac;
     try testing.expect(track.length != 0);
-    var first: [2]i16 = undefined;
+    var first: [2]i32 = undefined;
     const sample = first[0..track.format.channels];
     try track.read(0, sample);
-    var buf: [2]i16 = undefined;
+    var buf: [2]i32 = undefined;
     for ([_]usize{ track.length / 2, track.length - 1, 0 }) |pos| {
         track.read(pos, buf[0..sample.len]) catch |err| switch (err) {
             error.InvalidFlac => return,
             else => return err,
         };
     }
-    try testing.expectEqualSlices(i16, sample, buf[0..sample.len]);
+    try testing.expectEqualSlices(i32, sample, buf[0..sample.len]);
     try testing.expectError(error.InvalidFrameRange, track.read(track.length, sample));
 }
