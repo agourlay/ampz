@@ -338,9 +338,8 @@ const App = struct {
         } else {
             try d.label(box.x + box.w - 17, 31, 12, theme.muted, .normal, "x");
         }
-        const view = X.inputViewport(input.text()[0..input.cursor], width);
-        try d.label(x, 31, width, theme.text, .normal, input.text()[view.start..input.cursor]);
-        try d.label(x + view.caret, 31, width - view.caret, theme.text, .normal, input.text()[input.cursor..]);
+        const view = X.inputViewport(input.text(), input.cursor, width, d.normal_pitch);
+        try d.label(x, 31, width, theme.text, .normal, input.text()[view.start..view.end]);
         if (a.searching) try d.rect(x + view.caret, 18, 1, 16, theme.accent);
     }
     fn queryChanged(a: *App) !void {
@@ -373,7 +372,7 @@ const App = struct {
         try a.drawSearch(l.searchBox());
         const total = v.visible.items.len;
         const count = try std.fmt.bufPrint(&buf, "{d} {s}", .{ total, if (total == 1) "track" else "tracks" });
-        const count_w = count.len * 6;
+        const count_w = count.len * d.normal_pitch;
         try d.label(l.w - 20 - count_w, 32, count_w, theme.muted, .normal, count);
         const folder_x = l.searchBox().x + l.searchBox().w + 16;
         const folder_w = (l.w - 32 - count_w) -| folder_x;
@@ -428,7 +427,7 @@ const App = struct {
         const elapsed = if (song) |s| a.p.position / s.rate() else 0;
         const length = if (song) |s| s.length() / s.rate() else 0;
         const clock = try std.fmt.bufPrint(&buf, "{d}:{d:0>2} / {d}:{d:0>2}", .{ elapsed / 60, elapsed % 60, length / 60, length % 60 });
-        try d.label(rail.x + (rail.w -| clock.len * 6), y + 70, clock.len * 6, theme.muted, .normal, clock);
+        try d.label(rail.x + (rail.w -| clock.len * d.normal_pitch), y + 70, clock.len * d.normal_pitch, theme.muted, .normal, clock);
         try d.rect(rail.x, rail.y, rail.w, rail.h, theme.slider_rail);
         if (song) |s| {
             if (a.p.position > 0) try d.rect(rail.x, rail.y, progress.xAt(a.p.position, s.length()) - rail.x + 1, rail.h, theme.accent);
@@ -456,8 +455,8 @@ const App = struct {
                     input.* = .{};
                     try a.queryChanged();
                 } else {
-                    const view = X.inputViewport(input.text()[0..input.cursor], box.w - 36);
-                    input.cursor = view.start + X.inputHit(input.text()[view.start..], x -| (box.x + 10));
+                    const view = X.inputViewport(input.text(), input.cursor, box.w - 36, a.display.normal_pitch);
+                    input.cursor = view.start + X.inputHit(input.text()[view.start..view.end], x -| (box.x + 10), a.display.normal_pitch);
                 }
                 a.last_click = null;
                 return;

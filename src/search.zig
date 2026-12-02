@@ -1,11 +1,46 @@
 const std = @import("std");
 const Track = @import("library.zig").Track;
 
+const unicode = @import("text.zig");
+
+fn nextSearch(text: []const u8, pos: *usize) ?u21 {
+    while (pos.* < text.len) {
+        const c = unicode.nextComposed(text, pos);
+        if (c == 0x200b) continue;
+        return if (c < 128) std.ascii.toLower(@intCast(c)) else c;
+    }
+    return null;
+}
+
+fn needsComposition(s: []const u8) bool {
+    for ([_][]const u8{ "\u{200b}", "\u{0308}", "\u{3099}", "\u{309a}" }) |mark| {
+        if (std.mem.find(u8, s, mark) != null) return true;
+    }
+    return false;
+}
+
+fn contains(field: []const u8, word: []const u8, normalize_word: bool) bool {
+    if (!normalize_word and !needsComposition(field)) return std.ascii.findIgnoreCase(field, word) != null;
+    var start: usize = 0;
+    var needle: usize = 0;
+    const first = nextSearch(word, &needle) orelse return true;
+    while (nextSearch(field, &start)) |c| {
+        if (c != first) continue;
+        var pos = start;
+        var i = needle;
+        while (nextSearch(word, &i)) |wanted| {
+            if (nextSearch(field, &pos) != wanted) break;
+        } else return true;
+    }
+    return false;
+}
+
 pub fn matches(track: *const Track, query: []const u8) bool {
     var words = std.mem.tokenizeAny(u8, query, " \t\n\r");
     while (words.next()) |word| {
+        const normalize_word = needsComposition(word);
         for ([_][]const u8{ track.title, track.artist, track.album, track.path }) |field| {
-            if (std.ascii.findIgnoreCase(field, word) != null) break;
+            if (contains(field, word, normalize_word)) break;
         } else return false;
     }
     return true;
@@ -27,17 +62,27 @@ pub const Input = struct {
         for (value, input.data[input.cursor..][0..value.len]) |byte, *out| out.* = if (byte < 32 or byte == 127) ' ' else byte;
         input.len += value.len;
         input.cursor += value.len;
+        input.snapCursor();
+
         return true;
     }
 
+    // Inserting or erasing bytes can join glyphs across the edit.
+    fn snapCursor(input: *Input) void {
+        var pos: usize = 0;
+        while (pos < input.cursor) pos = unicode.nextBoundary(input.text(), pos);
+        input.cursor = pos;
+    }
+
     pub fn move(input: *Input, forward: bool) void {
-        if (forward) {
-            if (input.cursor == input.len) return;
-            input.cursor += std.unicode.utf8ByteSequenceLength(input.data[input.cursor]) catch unreachable;
-        } else {
-            if (input.cursor == 0) return;
-            input.cursor -= 1;
-            while (input.data[input.cursor] & 0xc0 == 0x80) input.cursor -= 1;
+        var boundary: usize = 0;
+        while (boundary < input.len) {
+            const next = unicode.nextBoundary(input.text(), boundary);
+            if ((forward and next > input.cursor) or (!forward and next >= input.cursor)) {
+                input.cursor = if (forward) next else boundary;
+                return;
+            }
+            boundary = next;
         }
     }
 
@@ -49,6 +94,7 @@ pub const Input = struct {
         @memmove(input.data[begin..][0 .. input.len - end], input.data[end..input.len]);
         input.len -= end - begin;
         input.cursor = begin;
+        input.snapCursor();
         return end > begin;
     }
 };
@@ -70,4 +116,23 @@ test "insert and delete preserve UTF-8 at the cursor" {
     try std.testing.expect(input.erase(false));
     try std.testing.expectEqualStrings("東", input.text());
     try std.testing.expect(!input.insert("\xff"));
+}
+
+test "equivalent visible words match in either spelling" {
+    const t = Track{ .path = "", .artist = "山\u{200b}川", .album = "ü", .title = "か\u{3099} u\u{0308}" };
+    try std.testing.expect(matches(&t, "山川 が ü"));
+    try std.testing.expect(matches(&t, "u\u{0308}"));
+    try std.testing.expect(!matches(&t, "山中"));
+}
+test "cursor movement and deletion follow rendered glyphs" {
+    for ([_][]const u8{ "u\u{0308}", "か\u{3099}", "👩🏽‍🎤", "♥\u{fe0e}" }) |glyph| {
+        var input: Input = .{};
+        try std.testing.expect(input.insert(glyph));
+        input.move(false);
+        try std.testing.expectEqual(0, input.cursor);
+        input.move(true);
+        try std.testing.expectEqual(glyph.len, input.cursor);
+        try std.testing.expect(input.erase(false));
+        try std.testing.expectEqual(0, input.len);
+    }
 }

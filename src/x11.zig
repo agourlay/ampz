@@ -1,5 +1,5 @@
 //! Small X11 core-protocol client. Labels mix server fonts with bundled
-//! Japanese glyphs. Repaints are composed in a pixmap and copied to the window.
+//! Japanese and Korean glyphs. Repaints are composed in a pixmap and copied to the window.
 const std = @import("std");
 const sock = @import("socket.zig");
 const japanese = @import("japanese.zig");
@@ -92,59 +92,67 @@ fn blend(fg: u32, bg: u32, coverage: u32) u32 {
 
 pub const Font = enum { normal, bold };
 
-fn nextCodepoint(value: []const u8, pos: *usize) u21 {
-    const rest = value[pos.*..];
-    pos.* += 1;
-    const n = std.unicode.utf8ByteSequenceLength(rest[0]) catch return 0xfffd;
-    if (n > rest.len) return 0xfffd;
-    const code = std.unicode.utf8Decode(rest[0..n]) catch return 0xfffd;
-    pos.* += n - 1;
-    return if (code < 32 or code == 127) ' ' else code;
-}
+const unicode = @import("text.zig");
 
 const Letter = struct { code: u21 = 0, bitmap: ?*const japanese.Bitmap = null, tile: ?*const emoji.Tile = null, width: usize };
 
+// U+29F8 BIG SOLIDUS, a tall slash missing from the X11 fixed fonts.
+// The eight-pixel stroke spans the full 16-row bitmap.
+const big_solidus: japanese.Bitmap = blk: {
+    var bitmap: japanese.Bitmap = @splat(0);
+    for (0..16) |row| bitmap[2 * row] = @as(u8, 1) << @intCast(row / 2);
+    break :blk bitmap;
+};
+
+// U+0964 DEVANAGARI DANDA, an upright punctuation stroke.
+const danda: japanese.Bitmap = blk: {
+    var bitmap: japanese.Bitmap = @splat(0);
+    for (4..15) |row| bitmap[2 * row] = 0x20;
+    break :blk bitmap;
+};
+
 fn nextLetter(value: []const u8, pos: *usize, pitch: usize) ?Letter {
-    const start = pos.*;
-    var code = nextCodepoint(value, pos);
-    if (code == 0xfe0e or code == 0xfe0f or code == 0x200d) {
-        return null;
-    }
-    const icon = emoji.match(value[start..]);
-    if (code >= 'ぁ' and code <= 'ヾ' and pos.* < value.len) {
-        var next = pos.*;
-        if (japanese.composeKana(code, nextCodepoint(value, &next))) |composed| {
-            code = composed;
-            pos.* = next;
-        }
-    }
-    const bitmap = if (icon == null) japanese.lookup(code) else null;
-    const advance = if (icon != null) 16 else if (bitmap == null) pitch else if (code >= 0xff61 and code <= 0xff9f) @as(usize, 8) else 16;
-    if (icon) |m| pos.* = start + m.len;
-    return .{ .code = code, .bitmap = bitmap, .tile = if (icon) |m| m.tile else null, .width = advance };
+    const glyph = unicode.nextGlyph(value, pos) orelse return null;
+    const code = glyph.code;
+    if (code == '⧸') return .{ .code = code, .bitmap = &big_solidus, .width = 9 };
+    if (code == '।') return .{ .code = code, .bitmap = &danda, .width = 6 };
+    const bitmap = if (glyph.tile == null) japanese.lookup(code) else null;
+    const advance = if (glyph.tile != null) 16 else if (bitmap == null) pitch else if (code >= 0xff61 and code <= 0xff9f) @as(usize, 8) else 16;
+    return .{ .code = code, .bitmap = bitmap, .tile = glyph.tile, .width = advance };
 }
 
-// Keep the insertion point visible in the single-line search field.
-pub fn inputViewport(prefix: []const u8, width: usize) struct { start: usize, caret: usize } {
+// An editing cursor can sit between code points drawn as one glyph. Keep the
+// glyph together and draw the caret at its trailing edge in that case.
+pub fn inputViewport(text: []const u8, cursor: usize, width: usize, pitch: usize) struct { start: usize, end: usize, caret: usize } {
     var end: usize = 0;
     var start: usize = 0;
     var pixels: usize = 0;
-    while (end < prefix.len) {
-        if (nextLetter(prefix, &end, 6)) |letter| pixels += letter.width;
+    while (end < cursor) {
+        if (nextLetter(text, &end, pitch)) |letter| pixels += letter.width;
         while (pixels > width) {
-            if (nextLetter(prefix, &start, 6)) |letter| pixels -= letter.width;
+            if (nextLetter(text, &start, pitch)) |letter| pixels -= letter.width;
         }
     }
-    return .{ .start = start, .caret = pixels };
+    // Include whole glyphs to the right of the caret in the same visible slice.
+    var remaining = width - pixels;
+    while (end < text.len) {
+        var next = end;
+        if (nextLetter(text, &next, pitch)) |letter| {
+            if (letter.width > remaining) break;
+            remaining -= letter.width;
+        }
+        end = next;
+    }
+    return .{ .start = start, .end = end, .caret = pixels };
 }
 
-pub fn inputHit(text: []const u8, x: usize) usize {
+pub fn inputHit(text: []const u8, x: usize, pitch: usize) usize {
     var pos: usize = 0;
     var pixels: usize = 0;
     while (pos < text.len) {
         const start = pos;
-        const letter = nextLetter(text, &pos, 6) orelse continue;
-        if (pixels + letter.width / 2 > x) return start;
+        const letter = nextLetter(text, &pos, pitch) orelse continue;
+        if (pixels + (letter.width + 1) / 2 > x) return if (pixels == 0) 0 else start;
         pixels += letter.width;
     }
     return text.len;
@@ -154,17 +162,13 @@ fn fitLabel(value: []const u8, width: usize, pitch: usize, buf: *[240]Letter) []
     var used: usize = 0;
     var pos: usize = 0;
     var n: usize = 0;
-    while (pos < value.len and n < buf.len) {
-        const letter = nextLetter(value, &pos, pitch) orelse {
-            if (pos == value.len) return buf[0..n];
-            continue;
-        };
-        if (letter.width > width - used) break;
+    while (pos < value.len) {
+        const letter = nextLetter(value, &pos, pitch) orelse continue;
+        if (n == buf.len or letter.width > width - used) break;
         buf[n] = letter;
         used += letter.width;
         n += 1;
-        if (pos == value.len) return buf[0..n];
-    }
+    } else return buf[0..n];
     if (width >= 3 * pitch) {
         while (n > buf.len - 3 or width - used < 3 * pitch) {
             n -= 1;
@@ -189,6 +193,114 @@ test "mixed Japanese and Latin labels fit the column in pixels" {
     try std.testing.expectEqual(5, clipped.len);
     try std.testing.expectEqual(@as(u21, '京'), clipped[1].code);
     for (clipped[2..]) |c| try std.testing.expectEqual(@as(u21, '.'), c.code);
+}
+
+test "big solidus glyphs fit beside emoji and fullwidth quotes" {
+    var buf: [240]Letter = undefined;
+    for ([_]usize{ 6, 9 }) |pitch| {
+        const letters = fitLabel("🎶⧸⧸＂A＂", 240, pitch, &buf);
+        try std.testing.expectEqual(6, letters.len);
+        try std.testing.expect(letters[0].tile != null);
+        for (letters[1..3]) |slash| {
+            try std.testing.expectEqual(@as(u21, '⧸'), slash.code);
+            try std.testing.expect(slash.bitmap == &big_solidus);
+            try std.testing.expectEqual(9, slash.width);
+        }
+        try std.testing.expect(letters[3].bitmap != null and letters[5].bitmap != null);
+    }
+}
+
+test "search clicks choose the nearest caret around big solidus glyphs" {
+    const text = "界⧸⧸";
+    const start = "界".len;
+    const middle = "界⧸".len;
+    const x = inputViewport(text, start, 100, 6).caret;
+    try std.testing.expectEqual(start, inputHit(text, x + 4, 6));
+    try std.testing.expectEqual(middle, inputHit(text, x + 5, 6));
+    try std.testing.expectEqual(middle, inputHit(text, x + 9 + 4, 6));
+    try std.testing.expectEqual(text.len, inputHit(text, x + 9 + 5, 6));
+}
+
+test "search viewport keeps a composed glyph together across the caret" {
+    const text = "Au\u{0308}Z";
+    for ([_]usize{ "Au".len, "Au\u{0308}".len }) |cursor| {
+        const view = inputViewport(text, cursor, 6, 6);
+        try std.testing.expectEqualStrings("u\u{0308}", text[view.start..view.end]);
+        try std.testing.expectEqualStrings("Z", text[view.end..]);
+        try std.testing.expectEqual(6, view.caret);
+    }
+}
+
+test "search viewport preserves text presentation and excludes a clipped glyph from clicks" {
+    const text = "♥\u{fe0e}Z山";
+    const view = inputViewport(text, "♥".len, 20, 6);
+    const visible = text[view.start..view.end];
+    try std.testing.expectEqualStrings("♥\u{fe0e}Z", visible);
+    try std.testing.expectEqual(6, view.caret);
+    try std.testing.expectEqual(visible.len, inputHit(visible, 20, 6));
+}
+
+test "a full label only ellipsizes when another visible glyph follows" {
+    var buf: [240]Letter = undefined;
+    const letters: [buf.len]u8 = @splat('A');
+    const label = letters ++ "\u{200b}";
+    for ([_]usize{ 6, 9 }) |pitch| {
+        const full = fitLabel(label, buf.len * pitch, pitch, &buf);
+        try std.testing.expectEqual(buf.len, full.len);
+        for (full) |letter| try std.testing.expectEqual(@as(u21, 'A'), letter.code);
+        const clipped = fitLabel(label ++ "B", buf.len * pitch, pitch, &buf);
+        for (clipped[buf.len - 3 ..]) |letter| try std.testing.expectEqual(@as(u21, '.'), letter.code);
+    }
+}
+
+test "danda and Hangul fit alongside Latin letters in both fonts" {
+    const label = "A।가흩힣।B";
+    var buf: [240]Letter = undefined;
+    for ([_]usize{ 6, 9 }) |pitch| {
+        var text = (try std.unicode.Utf8View.init(label)).iterator();
+        var width: usize = 0;
+        const letters = fitLabel(label, 100, pitch, &buf);
+        for (letters) |letter| {
+            const code = text.nextCodepoint() orelse return error.UnexpectedGlyph;
+            try std.testing.expectEqual(code, letter.code);
+            const expected_width: usize = switch (code) {
+                '।' => 6,
+                0xac00...0xd7a3 => 16,
+                else => pitch,
+            };
+            try std.testing.expectEqual(expected_width, letter.width);
+            if (code > 127) {
+                const bitmap = letter.bitmap orelse return error.MissingGlyph;
+                try std.testing.expect(!std.mem.allEqual(u8, bitmap, 0));
+            }
+            width += expected_width;
+        }
+        try std.testing.expect(text.nextCodepoint() == null);
+        try std.testing.expectEqual(letters.len, fitLabel(label, width, pitch, &buf).len);
+        const clipped = fitLabel(label, width - 1, pitch, &buf);
+        try std.testing.expectEqual(@as(u21, '.'), clipped[clipped.len - 1].code);
+    }
+}
+
+test "zero-width spaces, decomposed umlauts and the reference mark fit in both fonts" {
+    var buf: [240]Letter = undefined;
+    for ([_]usize{ 6, 9 }) |pitch| {
+        const spaced = fitLabel("\u{200b}山\u{200b}川\u{200b}", 32, pitch, &buf);
+        try std.testing.expectEqual(2, spaced.len);
+        try std.testing.expectEqual(@as(u21, '山'), spaced[0].code);
+        try std.testing.expectEqual(@as(u21, '川'), spaced[1].code);
+
+        const accented = fitLabel("u\u{0308}Z", 2 * pitch, pitch, &buf);
+        try std.testing.expectEqual(2, accented.len);
+        try std.testing.expectEqual(@as(u21, 'ü'), accented[0].code);
+        try std.testing.expectEqual(@as(u21, 'Z'), accented[1].code);
+
+        const mark = fitLabel("※", 16, pitch, &buf);
+        try std.testing.expectEqual(1, mark.len);
+        try std.testing.expectEqual(16, mark[0].width);
+        const bitmap = mark[0].bitmap orelse return error.MissingGlyph;
+        try std.testing.expect(!std.mem.allEqual(u8, bitmap, 0));
+    }
 }
 
 test "color emoji sequences fit as one glyph alongside Japanese and emoticons" {
@@ -238,6 +350,8 @@ pub const Display = struct {
     utf8_atom: u32 = 0,
     font_normal: u32,
     font_bold: u32,
+    normal_pitch: usize = 6,
+    bold_pitch: usize = 9,
     allocator: std.mem.Allocator = std.heap.page_allocator,
     pending: std.ArrayList(Event) = .empty,
     pending_pos: usize = 0,
@@ -340,9 +454,9 @@ pub const Display = struct {
         // Prefer Unicode bitmap fonts so international tags use their codepoints.
         const normal_pattern = "-misc-fixed-medium-r-*-*-13-*-*-*-c-60-iso10646-1";
         const bold_pattern = "-misc-fixed-bold-r-*-*-15-*-*-*-c-90-iso10646-1";
-        try self.openFont(self.font_normal, if (try self.fontExists(normal_pattern)) normal_pattern else "fixed");
+        self.normal_pitch = try self.openFont(self.font_normal, if (try self.fontExists(normal_pattern)) normal_pattern else "fixed");
         const boldname = if (try self.fontExists(bold_pattern)) bold_pattern else if (try self.fontExists("9x15bold")) "9x15bold" else "fixed";
-        try self.openFont(self.font_bold, boldname);
+        self.bold_pitch = try self.openFont(self.font_bold, boldname);
         const gc = try self.req(55, 0, 20);
         put32(gc, 4, self.gc);
         put32(gc, 8, self.window);
@@ -411,7 +525,7 @@ pub const Display = struct {
         const text = song orelse "ampz";
         var pos: usize = 0;
         while (pos < text.len) {
-            const code = nextCodepoint(text, &pos);
+            const code = unicode.nextCodepoint(text, &pos);
             var encoded: [4]u8 = undefined;
             const n = try std.unicode.utf8Encode(code, &encoded);
             if (n > utf8.len - bytes) break;
@@ -518,11 +632,18 @@ pub const Display = struct {
         try sock.read(d.fd, buf[0..count]);
         return u16at(&r, 8) > 0;
     }
-    fn openFont(d: *Display, id: u32, name: []const u8) !void {
+    fn openFont(d: *Display, id: u32, name: []const u8) !usize {
         const b = try d.req(45, 0, 12 + name.len);
         put32(b, 4, id);
         put16(b, 8, @intCast(name.len));
         @memcpy(b[12..][0..name.len], name);
+        const metrics = try d.req(48, 1, 12); // QueryTextExtents for one CHAR2B.
+        put32(metrics, 4, id);
+        metrics[9] = 'M';
+        const response = try d.reply();
+        const width: i32 = @bitCast(u32at(&response, 16));
+        if (width <= 0 or width > std.math.maxInt(i16)) return error.InvalidDisplay;
+        return @intCast(width);
     }
     fn makePixmap(d: *Display) !void {
         const b = try d.req(53, d.depth, 16);
@@ -643,7 +764,7 @@ pub const Display = struct {
     }
     pub fn label(d: *Display, x: usize, y: usize, width: usize, color: u32, font: Font, value: []const u8) !void {
         if (x >= d.width or y > d.height or value.len == 0) return;
-        const pitch: usize = if (font == .bold) 9 else 6;
+        const pitch = if (font == .bold) d.bold_pitch else d.normal_pitch;
         var buffer: [240]Letter = undefined;
         const chars = fitLabel(value, @min(width, d.width - x), pitch, &buffer);
         var pos = x;
@@ -764,4 +885,27 @@ test "keymap refresh preserves a clipboard reply and keys pressed during a layou
     try std.testing.expectEqual(0x6c6, display.keySym(event.header[1], 0));
     try std.testing.expectEqual(0, display.keys[38][1]);
     try std.testing.expectEqual(0, display.pending.items.len);
+}
+
+test "a fallback font uses its measured advance" {
+    const fds = try @import("test_socket.zig").pair();
+    defer sock.close(fds[0]);
+    defer sock.close(fds[1]);
+    var display: Display = .{ .fd = fds[0], .base = 1, .window = 2, .gc = 3, .pixmap = 4, .depth = 24, .font_normal = 5, .font_bold = 6 };
+    var reply: [32]u8 = @splat(0);
+    reply[0] = 1;
+    put32(&reply, 16, 6);
+    try sock.write(fds[1], &reply);
+    display.bold_pitch = try display.openFont(display.font_bold, "fixed");
+    try display.label(0, 20, 12, 0, .bold, "AB");
+    var pos: usize = 0;
+    while (pos < display.used) {
+        const req = display.buffer[pos..];
+        if (req[0] == 75) {
+            try std.testing.expectEqual(2, req[16]);
+            return;
+        }
+        pos += @as(usize, u16at(req, 2)) * 4;
+    }
+    return error.MissingTextRequest;
 }

@@ -125,6 +125,9 @@ fn decodeText(alloc: Allocator, encoding: u8, raw: []const u8, default_le: bool)
             try out.appendSlice(alloc, buf[0..n]);
         }
     }
+    const trimmed = std.mem.trim(u8, out.items, " \r\n\t");
+    @memmove(out.items[0..trimmed.len], trimmed);
+    out.shrinkRetainingCapacity(trimmed.len);
     return out.toOwnedSlice(alloc);
 }
 fn readArtists(alloc: Allocator, track: *Track, encoding: u8, raw: []const u8) !void {
@@ -385,5 +388,15 @@ test "v2.4 artist lists retain distinct names and inherited UTF-16 byte order" {
         try readArtists(arena.allocator(), &track, encoding, raw);
         try std.testing.expect(track.hasArtist("Guest"));
         try std.testing.expectEqualStrings("A, Guest", track.artist);
+    }
+}
+
+test "track numbers trim whitespace across ID3 text encodings" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{ " 03/12 ", "\xff\xfe \x000\x003\x00/\x001\x002\x00 \x00", "\x00 \x000\x003\x00/\x001\x002\x00 ", " 03/12 " }, 0..) |raw, encoding| {
+        const decoded = try textValue(arena.allocator(), @intCast(encoding), raw);
+        try std.testing.expectEqualStrings("03/12", decoded);
+        try std.testing.expectEqual(3, number(decoded));
     }
 }

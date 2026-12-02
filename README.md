@@ -30,7 +30,7 @@ chmod +x ampz
 
 ## Library and controls
 
-ampz reads ID3v1 and ID3v2 tags from MP3 files and Vorbis comments from native FLAC files. For WAV files and untagged tracks, it takes the artist, album, and title from the folder and file names, such as `Artist/Album/Title.wav`. Each artist credited separately in ID3v2.4 or FLAC tags is searchable. Track names support Japanese text and color emoji.
+ampz reads ID3v1 and ID3v2 tags from MP3 files and Vorbis comments from native FLAC files. For WAV files and untagged tracks, it takes the artist, album, and title from the folder and file names, such as `Artist/Album/Title.wav`. Each artist credited separately in ID3v2.4 or FLAC tags is searchable. Track names support Japanese text, precomposed Korean Hangul syllables, and color emoji.
 
 Search narrows the current artist and album selection as you type. Words can match different fields in any order. For example, `quartet live` can match “City Quartet” in the artist field and “Live Sessions” in the album field. Search also covers titles and relative paths. ASCII letters match regardless of case.
 

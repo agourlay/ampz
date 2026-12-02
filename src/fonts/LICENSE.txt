@@ -1,4 +1,4 @@
-Japanese bitmap glyphs derived from Noto Sans CJK JP Regular, 16 pixels.
+Japanese and Hangul bitmap glyphs derived from Noto Sans CJK JP Regular, 16 pixels.
 © 2014-2021 Adobe (http://www.adobe.com/).
 https://github.com/notofonts/noto-cjk
 

@@ -7,7 +7,7 @@ pub const Bitmap = [32]u8;
 const record_size = 3 + @sizeOf(Bitmap);
 
 pub fn lookup(code: u21) ?*const Bitmap {
-    if (code < 0x3000) return null;
+    if (code < std.mem.readInt(u24, data[0..3], .little)) return null;
     var low: usize = 0;
     var high: usize = data.len / record_size;
     while (low < high) {
