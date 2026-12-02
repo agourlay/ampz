@@ -326,13 +326,6 @@ const Event = struct {
     header: [32]u8,
     // The only non-keyboard reply after startup is a bounded clipboard property.
     data: [@import("search.zig").Input.capacity]u8 = undefined,
-
-    fn readBody(e: *Event, fd: sock.Fd) !void {
-        if (e.header[0] != 1) return;
-        const words = u32at(&e.header, 4);
-        if (words > e.data.len / 4) return error.InvalidDisplay;
-        try sock.read(fd, e.data[0 .. words * 4]);
-    }
 };
 
 pub const Display = struct {
@@ -355,6 +348,14 @@ pub const Display = struct {
     allocator: std.mem.Allocator = std.heap.page_allocator,
     pending: std.ArrayList(Event) = .empty,
     pending_pos: usize = 0,
+    interactive: bool = false,
+    incoming: Event = undefined,
+    header_used: usize = 0,
+    body_used: usize = 0,
+    mapping: ?struct { sequence: u16, first: u8, count: u8 } = null,
+    mapping_bytes: std.ArrayList(u8) = .empty,
+    outgoing: std.ArrayList(u8) = .empty,
+    sent: usize = 0,
     sequence: u16 = 0,
     keys: [256][8]u32 = @splat(@splat(0)),
     clipboard: u32 = 0,
@@ -425,6 +426,7 @@ pub const Display = struct {
         const high = setup[27];
         if (low == 0 or low > high) return error.InvalidDisplay;
         errdefer self.pending.deinit(self.allocator);
+        errdefer self.mapping_bytes.deinit(self.allocator);
         try self.refreshKeys(low, high - low + 1);
         self.protocols = try self.atom("WM_PROTOCOLS");
         self.delete_atom = try self.atom("WM_DELETE_WINDOW");
@@ -470,6 +472,8 @@ pub const Display = struct {
     }
     pub fn close(d: *Display) void {
         d.pending.deinit(d.allocator);
+        d.outgoing.deinit(d.allocator);
+        d.mapping_bytes.deinit(d.allocator);
         sock.close(d.fd);
     }
     fn req(d: *Display, opcode: u8, detail: u8, size: usize) ![]u8 {
@@ -485,8 +489,36 @@ pub const Display = struct {
         return b;
     }
     fn flush(d: *Display) !void {
-        try sock.write(d.fd, d.buffer[0..d.used]);
-        d.used = 0;
+        if (d.interactive) {
+            try d.outgoing.appendSlice(d.allocator, d.buffer[0..d.used]);
+            d.used = 0;
+            try d.flushOutput();
+        } else {
+            try sock.write(d.fd, d.buffer[0..d.used]);
+            d.used = 0;
+        }
+    }
+
+    pub fn wantsWrite(d: *const Display) bool {
+        return d.sent < d.outgoing.items.len;
+    }
+
+    pub fn flushOutput(d: *Display) !void {
+        while (d.wantsWrite()) {
+            const rest = d.outgoing.items[d.sent..];
+            const n = sock.linux.sendto(d.fd, rest.ptr, rest.len, sock.linux.MSG.DONTWAIT | sock.linux.MSG.NOSIGNAL, null, 0);
+            switch (sock.linux.errno(n)) {
+                .SUCCESS => {
+                    if (n == 0) return error.Disconnected;
+                    d.sent += n;
+                },
+                .INTR => continue,
+                .AGAIN => return,
+                else => return error.Disconnected,
+            }
+        }
+        d.outgoing.clearRetainingCapacity();
+        d.sent = 0;
     }
     fn reply(d: *Display) ![32]u8 {
         try d.flush();
@@ -537,8 +569,12 @@ pub const Display = struct {
         try d.property(39, 31, 8, legacy[0..latin]); // WM_NAME, STRING
         try d.property(d.name_atom, d.utf8_atom, 8, utf8[0..bytes]);
     }
-    pub fn nextEvent(d: *Display) !Event {
-        if (d.pending_pos < d.pending.items.len) {
+    pub fn hasPending(d: *const Display) bool {
+        return d.mapping == null and d.pending_pos < d.pending.items.len;
+    }
+
+    pub fn nextEvent(d: *Display) !?Event {
+        if (d.hasPending()) {
             const e = d.pending.items[d.pending_pos];
             d.pending_pos += 1;
             if (d.pending_pos == d.pending.items.len) {
@@ -547,39 +583,55 @@ pub const Display = struct {
             }
             return e;
         }
-        var e: Event = undefined;
-        try sock.read(d.fd, &e.header);
-        try e.readBody(d.fd);
-        return e;
+        return d.receive();
+    }
+
+    fn receive(d: *Display) !?Event {
+        const packet = &d.incoming;
+        if (!try sock.fill(d.fd, &packet.header, &d.header_used, !d.interactive)) return null;
+        if (packet.header[0] == 0) return error.X11RequestFailed;
+        if (packet.header[0] == 1) {
+            const words = u32at(&packet.header, 4);
+            if (d.mapping) |m| {
+                if (m.sequence == u16at(&packet.header, 2)) {
+                    const per = packet.header[1];
+                    if (per == 0 or words != @as(u32, m.count) * per) return error.InvalidDisplay;
+                    try d.mapping_bytes.resize(d.allocator, words * 4);
+                    if (!try sock.fill(d.fd, d.mapping_bytes.items, &d.body_used, !d.interactive)) return null;
+                    for (d.keys[m.first..][0..m.count], 0..) |*levels, row| {
+                        levels.* = @splat(0);
+                        for (0..@min(levels.len, per)) |i| levels[i] = u32at(d.mapping_bytes.items, (row * per + i) * 4);
+                    }
+                    d.mapping = null;
+                    d.header_used = 0;
+                    d.body_used = 0;
+                    return null;
+                }
+            }
+            if (words > packet.data.len / 4) return error.InvalidDisplay;
+            if (!try sock.fill(d.fd, packet.data[0 .. words * 4], &d.body_used, !d.interactive)) return null;
+        }
+        d.header_used = 0;
+        d.body_used = 0;
+        const kind = packet.header[0] & 127;
+        if (d.mapping != null and (!d.interactive or kind == 2 or kind == 34)) {
+            try d.pending.append(d.allocator, packet.*);
+            return null;
+        }
+        return packet.*;
     }
 
     pub fn refreshKeys(d: *Display, first: u8, count: u8) !void {
         if (count == 0) return;
-        const end = @as(usize, first) + count;
-        if (end > d.keys.len) return error.InvalidDisplay;
-        const request = try d.req(101, 0, 8); // GetKeyboardMapping
+        if (@as(usize, first) + count > d.keys.len) return error.InvalidDisplay;
+        const request = try d.req(101, 0, 8);
         request[4] = first;
         request[5] = count;
+        d.mapping = .{ .sequence = d.sequence, .first = first, .count = count };
         try d.flush();
-        while (true) {
-            var e: Event = undefined;
-            try sock.read(d.fd, &e.header);
-            if (e.header[0] == 0) return error.X11RequestFailed;
-            if (e.header[0] == 1 and u16at(&e.header, 2) == d.sequence) {
-                const per = e.header[1];
-                if (per == 0 or u32at(&e.header, 4) != @as(u32, count) * per) return error.InvalidDisplay;
-                var row: [255 * 4]u8 = undefined;
-                for (d.keys[first..end]) |*levels| {
-                    try sock.read(d.fd, row[0 .. @as(usize, per) * 4]);
-                    levels.* = @splat(0);
-                    for (0..@min(levels.len, per)) |i| levels[i] = u32at(&row, i * 4);
-                }
-                return;
-            }
-            // Preserve keypresses and outstanding clipboard replies in wire order.
-            try e.readBody(d.fd);
-            try d.pending.append(d.allocator, e);
-        }
+        if (!d.interactive) while (d.mapping != null) {
+            _ = try d.receive();
+        };
     }
 
     pub fn keySym(d: *const Display, code: u8, state: u16) u32 {
@@ -789,12 +841,20 @@ pub const Display = struct {
         }
     }
     pub fn present(d: *Display) !void {
+        try d.presentArea(0, 0, d.width, d.height);
+    }
+
+    pub fn presentArea(d: *Display, x: usize, y: usize, width: usize, height: usize) !void {
         const b = try d.req(62, 0, 28);
         put32(b, 4, d.pixmap);
         put32(b, 8, d.window);
         put32(b, 12, d.gc);
-        put16(b, 24, d.width);
-        put16(b, 26, d.height);
+        put16(b, 16, @intCast(x));
+        put16(b, 18, @intCast(y));
+        put16(b, 20, @intCast(x));
+        put16(b, 22, @intCast(y));
+        put16(b, 24, @intCast(width));
+        put16(b, 26, @intCast(height));
         try d.flush();
     }
 };
@@ -878,9 +938,9 @@ test "keymap refresh preserves a clipboard reply and keys pressed during a layou
     put32(&value, 0, 0x6c6);
     try sock.write(fds[1], &value);
     try display.refreshKeys(38, 1);
-    const saved = try display.nextEvent();
+    const saved = (try display.nextEvent()).?;
     try std.testing.expectEqualStrings("text", saved.data[0..4]);
-    const event = try display.nextEvent();
+    const event = (try display.nextEvent()).?;
     try std.testing.expectEqual(2, event.header[0]);
     try std.testing.expectEqual(0x6c6, display.keySym(event.header[1], 0));
     try std.testing.expectEqual(0, display.keys[38][1]);
@@ -908,4 +968,67 @@ test "a fallback font uses its measured advance" {
         pos += @as(usize, u16at(req, 2)) * 4;
     }
     return error.MissingTextRequest;
+}
+
+test "partial display packets and keyboard mapping never wait on the desktop thread" {
+    const t = std.testing;
+    const fds = try @import("test_socket.zig").pair();
+    defer sock.close(fds[1]);
+    var d: Display = .{ .fd = fds[0], .interactive = true, .allocator = t.allocator, .base = 1, .window = 2, .gc = 3, .pixmap = 4, .depth = 24, .font_normal = 5, .font_bold = 6 };
+    defer d.close();
+    try d.refreshKeys(38, 1);
+    var key: [32]u8 = @splat(0);
+    key[0] = 2;
+    key[1] = 38;
+    try sock.write(fds[1], key[0..2]);
+    try t.expect(try d.nextEvent() == null);
+    try sock.write(fds[1], key[2..]);
+    try t.expect(try d.nextEvent() == null);
+    try t.expect(!d.hasPending());
+
+    var expose = key;
+    expose[0] = 12;
+    try sock.write(fds[1], &expose);
+    try t.expectEqual(12, (try d.nextEvent()).?.header[0]);
+
+    var mapping: [36]u8 = @splat(0);
+    mapping[0] = 1;
+    mapping[1] = 1;
+    put16(&mapping, 2, 1);
+    put32(&mapping, 4, 1);
+    put32(&mapping, 32, 'f');
+    try sock.write(fds[1], mapping[0..34]);
+    try t.expect(try d.nextEvent() == null);
+    try sock.write(fds[1], mapping[34..]);
+    try t.expect(try d.nextEvent() == null);
+    try t.expect(d.hasPending());
+    try t.expectEqual(@as(u32, 'f'), d.keySym((try d.nextEvent()).?.header[1], 0));
+}
+
+test "display output resumes after socket backpressure without losing bytes" {
+    const t = std.testing;
+    const fds = try @import("test_socket.zig").pair();
+    defer sock.close(fds[1]);
+    var d: Display = .{ .fd = fds[0], .interactive = true, .allocator = t.allocator, .base = 1, .window = 2, .gc = 3, .pixmap = 4, .depth = 24, .font_normal = 5, .font_bold = 6 };
+    defer d.close();
+    const packet: [32768]u8 = @splat(42);
+    var submitted: usize = 0;
+    while (!d.wantsWrite()) {
+        d.buffer = packet;
+        d.used = packet.len;
+        try d.flush();
+        submitted += packet.len;
+        try t.expect(submitted < 16 * 1024 * 1024);
+    }
+    var received: usize = 0;
+    while (received < submitted) {
+        var bytes: [32768]u8 = undefined;
+        var used: usize = 0;
+        _ = try sock.fill(fds[1], &bytes, &used, false);
+        try t.expect(used != 0 and std.mem.allEqual(u8, bytes[0..used], 42));
+        received += used;
+        try d.flushOutput();
+    }
+    try t.expectEqual(submitted, received);
+    try t.expect(!d.wantsWrite());
 }

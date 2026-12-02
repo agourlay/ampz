@@ -17,6 +17,24 @@ pub fn connect(path: []const u8, flags: u32) !Fd {
 pub fn close(fd: Fd) void {
     _ = linux.close(fd);
 }
+// Accumulate a message across poll iterations. During desktop initialization
+// the same reader can wait for its reply before the event loop starts.
+pub fn fill(fd: Fd, buffer: []u8, used: *usize, wait: bool) !bool {
+    while (used.* < buffer.len) {
+        const rest = buffer[used.*..];
+        const n = linux.recvfrom(fd, rest.ptr, rest.len, if (wait) 0 else linux.MSG.DONTWAIT, null, null);
+        switch (linux.errno(n)) {
+            .SUCCESS => {
+                if (n == 0) return error.Disconnected;
+                used.* += n;
+            },
+            .INTR => continue,
+            .AGAIN => if (!wait) return false else return error.ReadFailed,
+            else => return error.ReadFailed,
+        }
+    }
+    return true;
+}
 pub fn read(fd: Fd, buffer: []u8) !void {
     var rest = buffer;
     while (rest.len != 0) {

@@ -2,6 +2,7 @@ const std = @import("std");
 const mp3 = @import("mp3.zig");
 const Wav = @import("wav.zig").Wav;
 const Flac = @import("flac.zig").Flac;
+const Job = @import("job.zig").Job;
 const pulse = @import("pulse.zig");
 
 const Trimming = struct { lead: usize = 0, tail: usize = 0 };
@@ -44,10 +45,11 @@ const Mp3Song = struct {
         defer frames.deinit(alloc);
         const audio = mp3.withoutTrailingTags(data);
         var pos = mp3.tagSize(audio);
-        const first = mp3.next(audio, &pos) orelse return error.NoLayerIIIFrames;
+        const first = try mp3.nextCancelable(audio, &pos, io) orelse return error.NoLayerIIIFrames;
         const trim = xing(first);
         if (trim == null) try frames.append(alloc, pos - first.h.size);
-        while (mp3.next(audio, &pos)) |frame| {
+        while (try mp3.nextCancelable(audio, &pos, io)) |frame| {
+            if (frames.items.len % 256 == 0) try io.checkCancel();
             if (frame.h.rate != first.h.rate or frame.h.channels != first.h.channels) return error.ChangingAudioFormat;
             try frames.append(alloc, pos - frame.h.size);
         }
@@ -124,6 +126,38 @@ pub const Song = union(enum) {
         };
     }
 };
+const SeekResult = struct { song: Song, failure: ?anyerror = null };
+
+fn prepareFlac(io: std.Io, song: Song, position: usize) SeekResult {
+    var result: SeekResult = .{ .song = song };
+    result.song.flac.prepareSeek(io, position) catch |err| {
+        result.failure = err;
+    };
+    return result;
+}
+
+fn loadTrack(alloc: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8) !Song {
+    defer alloc.free(path);
+    return Song.load(alloc, io, dir, path);
+}
+
+const Pending = union(enum) {
+    load: Job(loadTrack),
+    seek: Job(prepareFlac),
+};
+
+// Future.cancel joins the worker. Perform that join off the desktop thread,
+// and preserve the frame index if the replacement is a seek on the same song.
+fn cancelPreparation(io: std.Io, work: Pending) ?Song {
+    var pending = work;
+    return switch (pending) {
+        .load => |*load| load.finish(io, true) catch null,
+        .seek => |*seek_job| seek_job.finish(io, true).song,
+    };
+}
+
+pub const Timeline = struct { rate: u32, length: usize };
+
 pub const Player = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
@@ -138,8 +172,88 @@ pub const Player = struct {
     position: usize = 0,
     decoded_frame: ?usize = null,
     volume: usize = 100,
+    pending: ?Pending = null,
+    seeking: ?Timeline = null,
+    canceling: ?Job(cancelPreparation) = null,
+    replacement: union(enum) { stop, load: []const u8, seek: usize } = .stop,
+
+    pub fn timeline(p: *const Player) ?Timeline {
+        if (p.song) |*s| return .{ .rate = s.rate(), .length = s.length() };
+        return p.seeking;
+    }
+
+    pub fn jobFd(p: *const Player) i32 {
+        if (p.canceling) |job| return job.fd;
+        return switch (p.pending orelse return -1) {
+            inline else => |job| job.fd,
+        };
+    }
+
+    fn finishJob(p: *Player, cancel: bool) !void {
+        const job = if (p.pending) |*j| j else return;
+        defer p.pending = null;
+        switch (job.*) {
+            .load => |*load| p.song = try load.finish(p.io, cancel),
+            .seek => |*seek_job| {
+                const result = seek_job.finish(p.io, cancel);
+                p.seeking = null;
+                p.song = result.song;
+                if (result.failure) |err| return err;
+            },
+        }
+    }
+
+    pub fn prepared(p: *Player) !void {
+        errdefer p.stop();
+        if (p.canceling != null) return p.startReplacement();
+        try p.finishJob(false);
+        try p.openStream();
+    }
+
+    fn supersede(p: *Player) !void {
+        if (p.pending) |work| {
+            p.canceling = try Job(cancelPreparation).start(p.io, .{ p.io, work });
+            p.pending = null;
+        }
+    }
+
+    fn startReplacement(p: *Player) !void {
+        var old = p.canceling.?.finish(p.io, false);
+        p.canceling = null;
+        const next = p.replacement;
+        p.replacement = .stop;
+        if (next == .seek) {
+            p.song = old.?;
+            p.seeking = null;
+            return p.seek(next.seek);
+        }
+        if (old) |*song| song.deinit(p.alloc);
+        if (next == .load) try p.startLoad(next.load);
+    }
+
+    fn discardReplacement(p: *Player) void {
+        if (p.replacement == .load) p.alloc.free(p.replacement.load);
+        p.replacement = .stop;
+    }
 
     pub fn stop(p: *Player) void {
+        p.discardReplacement();
+        if (p.canceling) |*job| {
+            p.song = job.finish(p.io, false);
+            p.canceling = null;
+        }
+        p.finishJob(true) catch {};
+        p.clear();
+    }
+
+    pub fn stopPlayback(p: *Player) !void {
+        try p.supersede();
+        p.discardReplacement();
+        p.clear();
+    }
+
+    fn clear(p: *Player) void {
+        p.seeking = null;
         if (p.stream) |*s| s.close();
         if (p.song) |*s| s.deinit(p.alloc);
         p.stream = null;
@@ -149,24 +263,48 @@ pub const Player = struct {
         p.paused = false;
     }
     pub fn play(p: *Player, idx: usize, path: []const u8) !void {
-        p.stop();
-        errdefer p.stop();
-        p.song = try Song.load(p.alloc, p.io, p.dir, path);
+        try p.stopPlayback();
+        const owned_path = try p.alloc.dupe(u8, path);
+        if (p.canceling != null) {
+            p.replacement = .{ .load = owned_path };
+        } else try p.startLoad(owned_path);
         p.track = idx;
-        try p.seek(0);
     }
+
+    fn startLoad(p: *Player, path: []const u8) !void {
+        errdefer p.alloc.free(path);
+        p.pending = .{ .load = try Job(loadTrack).start(p.io, .{ p.alloc, p.io, p.dir, path }) };
+    }
+
     pub fn seek(p: *Player, target: usize) !void {
+        if (p.seeking) |info| {
+            try p.supersede();
+            p.position = @min(target, info.length - 1);
+            p.replacement = .{ .seek = p.position };
+            return;
+        }
         const song = p.song orelse return;
         if (p.stream) |*s| s.close();
         p.stream = null;
-        p.decoded_frame = null;
         errdefer p.stop();
         p.position = @min(target, song.length() - 1);
-        if (song == .mp3) {
+        if (song == .flac) {
+            p.pending = .{ .seek = try Job(prepareFlac).start(p.io, .{ p.io, song, p.position }) };
+            p.seeking = .{ .rate = song.rate(), .length = song.length() };
+            p.song = null; // Only the worker owns the compressed data and mutable frame index.
+            return;
+        }
+        try p.openStream();
+    }
+
+    fn openStream(p: *Player) !void {
+        const song = &p.song.?;
+        p.decoded_frame = null;
+        if (song.* == .mp3) {
             const track = &song.mp3;
             try track.prime((p.position + track.lead) / track.format.samples(), &p.decoder, &p.buffer);
         }
-        const speaker_mask = switch (song) {
+        const speaker_mask = switch (song.*) {
             .wav => |track| track.format.speaker_mask,
             .flac => |track| track.speaker_mask,
             .mp3 => 0,
@@ -178,7 +316,7 @@ pub const Player = struct {
         if (p.stream) |*s| {
             try s.pause(!p.paused);
             p.paused = !p.paused;
-        }
+        } else if (p.track != null and p.jobFd() >= 0) p.paused = !p.paused;
     }
     fn readSamples(p: *Player, song: *Song, out: []i32) ![]const i32 {
         switch (song.*) {
@@ -681,4 +819,42 @@ test "24-bit WAV and FLAC preserve source PCM in PulseAudio packets across seeks
         }
         try t.expect(p.stream.?.drain_tag != null);
     }
+}
+
+test "replacing background loads and seeks preserves the selected track and samples" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "first.mp3", .data = @embedFile("fixtures/low-bitrate.mp3") });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "second.flac", .data = @embedFile("fixtures/variable.flac") });
+    var player: Player = .{ .alloc = t.allocator, .io = t.io, .dir = tmp.dir, .settings = .{ .path = "" } };
+    defer player.stop();
+    try player.play(1, "first.mp3");
+    var path = "second.flac".*;
+    try player.play(2, &path);
+    @memset(&path, 'X');
+    try t.expectEqual(@as(?usize, 2), player.track);
+    try t.expect(player.song == null and player.jobFd() >= 0);
+    try t.expect(player.canceling != null);
+    try player.startReplacement();
+    try player.finishJob(false);
+    var samples: [2]i32 = undefined;
+    const ch = player.song.?.channels();
+    try player.song.?.flac.read(1, samples[0..ch]);
+    const length = player.timeline().?.length;
+    try player.seek(length - 1);
+    try t.expect(player.song == null and player.timeline().?.length == length);
+    try player.toggle();
+    try player.seek(1);
+    try t.expect(player.canceling != null);
+    try player.startReplacement();
+    try player.finishJob(false);
+    try t.expect(player.paused);
+    try t.expectEqual(1, player.position);
+    var actual: [2]i32 = undefined;
+    try player.song.?.flac.read(1, actual[0..ch]);
+    try t.expectEqualSlices(i32, samples[0..ch], actual[0..ch]);
+    try player.seek(length - 1);
+    player.stop();
+    try t.expect(player.timeline() == null and player.jobFd() == -1);
 }

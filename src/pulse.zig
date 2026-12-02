@@ -95,29 +95,12 @@ const Receiver = struct {
     buf: [20 + 4096]u8 = undefined,
     used: usize = 0,
 
-    fn fill(r: *Receiver, fd: socket.Fd, end: usize) !bool {
-        while (r.used < end) {
-            const dest = r.buf[r.used..end];
-            const n = socket.linux.recvfrom(fd, dest.ptr, dest.len, socket.linux.MSG.DONTWAIT, null, null);
-            switch (socket.linux.errno(n)) {
-                .SUCCESS => {
-                    if (n == 0) return error.Disconnected;
-                    r.used += n;
-                },
-                .INTR => continue,
-                .AGAIN => return false,
-                else => return error.ReadFailed,
-            }
-        }
-        return true;
-    }
-
     fn receive(r: *Receiver, fd: socket.Fd) !?Message {
-        if (!try r.fill(fd, 20)) return null;
+        if (!try socket.fill(fd, r.buf[0..20], &r.used, false)) return null;
         const len = std.mem.readInt(u32, r.buf[0..4], .big);
         if (len > r.buf.len - 20 or std.mem.readInt(u32, r.buf[4..8], .big) != control) return error.InvalidSoundReply;
         const end = 20 + len;
-        if (!try r.fill(fd, end)) return null;
+        if (!try socket.fill(fd, r.buf[0..end], &r.used, false)) return null;
         r.used = 0;
         return .{ .bytes = r.buf[20..end] };
     }

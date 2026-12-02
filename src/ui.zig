@@ -167,6 +167,22 @@ const View = struct {
     artist: ?[]const u8 = null,
     album: ?[]const u8 = null,
     panes: std.EnumArray(Pane, struct { cursor: usize = 0, scroll: usize = 0 }) = .initFill(.{}),
+    fn deinit(v: *View) void {
+        v.artists.deinit(v.alloc);
+        v.albums.deinit(v.alloc);
+        v.visible.deinit(v.alloc);
+    }
+
+    fn load(alloc: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, stopping: *const std.atomic.Value(bool)) !View {
+        const tracks = try @import("library.zig").scanWhile(arena, io, dir, stopping);
+        var view: View = .{ .alloc = alloc, .tracks = tracks };
+        errdefer view.deinit();
+        try view.names("artist", &view.artists);
+        try view.names("album", &view.albums);
+        try view.filter();
+        return view;
+    }
+
     fn names(v: *View, comptime field: []const u8, list: *std.ArrayList([]const u8)) !void {
         list.clearRetainingCapacity();
         var seen: std.StringHashMapUnmanaged(void) = .empty;
@@ -242,6 +258,7 @@ const App = struct {
     title_track: ?usize = null,
     message: []const u8 = "",
     dirty: bool = true,
+    scanning: bool = false,
 
     fn focusPane(a: *App, pane: Pane) void {
         a.searching = false;
@@ -288,7 +305,7 @@ const App = struct {
             return;
         };
         if (forward) {
-            if (row + 1 < a.v.visible.items.len) a.play(row + 1) else a.p.stop();
+            if (row + 1 < a.v.visible.items.len) a.play(row + 1) else a.p.stopPlayback() catch |err| a.failed(err);
         } else a.play(row -| 1);
         a.dirty = true;
     }
@@ -404,7 +421,7 @@ const App = struct {
             try d.label(album_x, y + 20, l.w - album_x - 12, theme.muted, .normal, t.album);
             try d.rect(l.side, y + row_h - 1, l.w - l.side, 1, theme.divider);
         }
-        if (v.visible.items.len == 0) try d.label(tx, l.start(.tracks) + 35, content, theme.muted, .normal, if (v.tracks.len == 0) "No MP3, WAV, or FLAC files in this folder." else "No tracks match the current filters.");
+        if (v.visible.items.len == 0) try d.label(tx, l.start(.tracks) + 35, content, theme.muted, .normal, if (a.scanning) "Scanning music folder…" else if (v.tracks.len == 0) "No MP3, WAV, or FLAC files in this folder." else "No tracks match the current filters.");
         if (!a.searching) try l.paneBounds(a.pane).outline(d);
         const y = l.bottom;
         try d.rect(0, y, l.w, 84, theme.chrome);
@@ -423,15 +440,7 @@ const App = struct {
         const name = if (a.message.len > 0) a.message else if (track) |t| t.title else "No track selected";
         try d.label(rail.x, y + 24, rail.w, if (a.message.len > 0) theme.accent else theme.text, .bold, name);
         if (track) |t| try d.label(rail.x, y + 41, rail.w, theme.muted, .normal, t.artist);
-        const song = a.p.song;
-        const elapsed = if (song) |s| a.p.position / s.rate() else 0;
-        const length = if (song) |s| s.length() / s.rate() else 0;
-        const clock = try std.fmt.bufPrint(&buf, "{d}:{d:0>2} / {d}:{d:0>2}", .{ elapsed / 60, elapsed % 60, length / 60, length % 60 });
-        try d.label(rail.x + (rail.w -| clock.len * d.normal_pitch), y + 70, clock.len * d.normal_pitch, theme.muted, .normal, clock);
-        try d.rect(rail.x, rail.y, rail.w, rail.h, theme.slider_rail);
-        if (song) |s| {
-            if (a.p.position > 0) try d.rect(rail.x, rail.y, progress.xAt(a.p.position, s.length()) - rail.x + 1, rail.h, theme.accent);
-        }
+        try a.drawProgress(l);
         const volume = l.volumeSlider();
         const volume_rail = volume.rail;
         try d.label(volume_rail.x, y + 34, 90, theme.muted, .normal, "Volume");
@@ -442,6 +451,32 @@ const App = struct {
         try d.present();
         a.dirty = false;
     }
+    fn drawProgress(a: *App, l: Layout) !void {
+        const d = a.display;
+        const progress = l.progressBar();
+        const rail = progress.rail;
+        const y = l.bottom;
+        const timeline = a.p.timeline();
+        const elapsed = if (timeline) |t| a.p.position / t.rate else 0;
+        const length = if (timeline) |t| t.length / t.rate else 0;
+        var buf: [64]u8 = undefined;
+        const clock = try std.fmt.bufPrint(&buf, "{d}:{d:0>2} / {d}:{d:0>2}", .{ elapsed / 60, elapsed % 60, length / 60, length % 60 });
+        const clock_width = clock.len * d.normal_pitch;
+        try d.rect(rail.x, y + 55, rail.w, 24, theme.chrome);
+        try d.label(rail.x + (rail.w -| clock_width), y + 70, clock_width, theme.muted, .normal, clock);
+        try d.rect(rail.x, rail.y, rail.w, rail.h, theme.slider_rail);
+        if (timeline) |t| {
+            if (a.p.position > 0) try d.rect(rail.x, rail.y, progress.xAt(a.p.position, t.length) - rail.x + 1, rail.h, theme.accent);
+        }
+    }
+
+    fn updateProgress(a: *App) !void {
+        const l = Layout.make(a.display);
+        try a.drawProgress(l);
+        const rail = l.progressBar().rail;
+        try a.display.presentArea(rail.x, rail.y, rail.w, l.bottom + 79 - rail.y);
+    }
+
     fn click(a: *App, button: u8, x: usize, y: usize, time: u32) !void {
         const l = Layout.make(a.display);
         a.dirty = true;
@@ -473,8 +508,8 @@ const App = struct {
                 a.step(true);
             } else if (l.volumeSlider().valueAt(x, y, 100)) |value| {
                 a.p.volume = value;
-            } else if (a.p.song) |song| {
-                if (l.progressBar().valueAt(x, y, song.length())) |target| a.seek(target);
+            } else if (a.p.timeline()) |timeline| {
+                if (l.progressBar().valueAt(x, y, timeline.length)) |target| a.seek(target);
             }
             return;
         }
@@ -580,8 +615,8 @@ const App = struct {
                 a.v.reveal(l, a.pane);
                 a.last_click = null;
             },
-            0xff51, 0xff53 => if (a.p.song) |s| {
-                const delta = @as(usize, s.rate()) *| 5;
+            0xff51, 0xff53 => if (a.p.timeline()) |timeline| {
+                const delta = @as(usize, timeline.rate) *| 5;
                 a.seek(if (sym == 0xff51) a.p.position -| delta else a.p.position +| delta);
             },
             else => {},
@@ -590,7 +625,7 @@ const App = struct {
         return true;
     }
     fn event(a: *App) !bool {
-        const packet = try a.display.nextEvent();
+        const packet = try a.display.nextEvent() orelse return true;
         const e = packet.header;
         switch (e[0] & 127) {
             0 => {
@@ -641,19 +676,30 @@ const App = struct {
         return true;
     }
 };
-pub fn run(alloc: std.mem.Allocator, display: *Display, tracks: []const Track, folder: []const u8, player: *Player) !void {
-    var app: App = .{ .display = display, .folder = folder, .p = player, .v = .{ .alloc = alloc, .tracks = tracks } };
-    defer app.v.artists.deinit(alloc);
-    defer app.v.albums.deinit(alloc);
-    defer app.v.visible.deinit(alloc);
-    try app.v.names("artist", &app.v.artists);
-    try app.v.names("album", &app.v.albums);
-    try app.v.filter();
+pub fn run(alloc: std.mem.Allocator, display: *Display, folder: []const u8, player: *Player) !void {
+    var app: App = .{ .display = display, .folder = folder, .p = player, .v = .{ .alloc = alloc, .tracks = &.{} } };
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    defer app.v.deinit();
+    var stopping = std.atomic.Value(bool).init(false);
+    const Scan = @import("job.zig").Job(View.load);
+    var scan: ?Scan = try Scan.start(player.io, .{ alloc, arena.allocator(), player.io, player.dir, &stopping });
+    app.scanning = true;
+    defer if (scan) |*job| {
+        stopping.store(true, .release);
+        if (job.finish(player.io, true)) |result| {
+            var unused = result;
+            unused.deinit();
+        } else |_| {}
+    };
+    display.interactive = true;
+    defer display.interactive = false;
+    var progress_dirty = false;
     while (true) {
-        const prev_seconds = if (player.song) |s| player.position / s.rate() else 0;
+        const before = player.position;
         player.pump() catch |err| app.failed(err);
-        if (player.song) |s| {
-            if (player.position / s.rate() != prev_seconds) app.dirty = true;
+        if (player.timeline()) |t| {
+            if (player.position / t.rate != before / t.rate) progress_dirty = true;
         }
         if (player.stream) |*stream| {
             if (stream.finished and !player.paused) {
@@ -661,17 +707,26 @@ pub fn run(alloc: std.mem.Allocator, display: *Display, tracks: []const Track, f
                 app.dirty = true;
             }
         }
-        if (app.dirty) try app.draw();
+        if (!display.wantsWrite() and app.dirty) {
+            try app.draw();
+            progress_dirty = false;
+        } else if (!display.wantsWrite() and progress_dirty) {
+            try app.updateProgress();
+            progress_dirty = false;
+        }
         var fds = [_]sock.linux.pollfd{
             .{ .fd = display.fd, .events = sock.linux.POLL.IN },
             .{ .fd = -1, .events = sock.linux.POLL.IN },
+            .{ .fd = if (scan) |*job| job.fd else -1, .events = sock.linux.POLL.IN },
+            .{ .fd = player.jobFd(), .events = sock.linux.POLL.IN },
         };
         if (player.stream) |*s| {
             fds[1].fd = s.fd;
             if (s.wantsWrite()) fds[1].events |= sock.linux.POLL.OUT;
         }
-        const queued = display.pending.items.len != 0;
-        const rc = sock.linux.poll(&fds, 2, if (queued) 0 else -1);
+        if (display.wantsWrite()) fds[0].events |= sock.linux.POLL.OUT;
+        const queued = display.hasPending();
+        const rc = sock.linux.poll(&fds, fds.len, if (queued) 0 else -1);
         switch (sock.linux.errno(rc)) {
             .SUCCESS => {},
             .INTR => continue,
@@ -685,7 +740,25 @@ pub fn run(alloc: std.mem.Allocator, display: *Display, tracks: []const Track, f
                 s.event() catch |err| app.failed(err);
             }
         }
-        if ((queued or fds[0].revents != 0) and !try app.event()) return;
+        if (fds[2].revents != 0) {
+            const result = scan.?.finish(player.io, false);
+            scan = null;
+            var loaded = try result;
+            loaded.query = app.v.query;
+            app.v.deinit();
+            app.v = loaded;
+            if (app.v.query.len != 0) try app.v.filter();
+            app.scanning = false;
+            app.dirty = true;
+        }
+        if (fds[3].revents != 0) {
+            player.prepared() catch |err| app.failed(err);
+            app.dirty = true;
+        }
+        if (fds[0].revents & sock.linux.POLL.OUT != 0) try display.flushOutput();
+        if (queued or fds[0].revents & (sock.linux.POLL.IN | sock.linux.POLL.ERR | sock.linux.POLL.HUP | sock.linux.POLL.NVAL) != 0) {
+            if (!try app.event()) return;
+        }
     }
 }
 
@@ -865,12 +938,14 @@ test "guest artist filter and search find a duet by either performer" {
 
 test "window processes quit while a sound reply is incomplete" {
     const t = std.testing;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
     const packet = "\x00\x00\x00\x0a\xff\xff\xff\xff" ++ @as([12]u8, @splat(0)) ++
         "L\x00\x00\x00\x02L\x00\x00\x00\x04";
     for ([_]usize{ 7, 24 }) |split| {
         const sound = try @import("test_socket.zig").pair();
         defer sock.close(sound[1]);
-        var player: Player = .{ .alloc = t.allocator, .io = t.io, .dir = .cwd(), .settings = .{ .path = "" }, .stream = .{ .fd = sound[0], .channel = 1, .credit = 0, .drain_tag = 4 } };
+        var player: Player = .{ .alloc = t.allocator, .io = t.io, .dir = tmp.dir, .settings = .{ .path = "" }, .stream = .{ .fd = sound[0], .channel = 1, .credit = 0, .drain_tag = 4 } };
         defer player.stop();
         try sock.write(sound[1], packet[0..split]);
 
@@ -883,7 +958,7 @@ test "window processes quit while a sound reply is incomplete" {
         quit[0] = 2; // KeyPress
         quit[1] = 24;
         try sock.write(x11[1], &quit);
-        try run(t.allocator, &display, &.{}, "Music", &player);
+        try run(t.allocator, &display, "Music", &player);
         try t.expect(player.stream != null and !player.stream.?.finished);
         var audio_fd = [_]sock.linux.pollfd{.{ .fd = sound[0], .events = sock.linux.POLL.IN }};
         try t.expectEqual(0, sock.linux.poll(&audio_fd, 1, 0)); // The loop consumed the prefix before quitting.
@@ -891,4 +966,37 @@ test "window processes quit while a sound reply is incomplete" {
         try player.stream.?.event();
         try t.expect(player.stream.?.finished);
     }
+}
+
+test "a clock tick presents only the transport progress region" {
+    const t = std.testing;
+    const fds = try @import("test_socket.zig").pair();
+    defer sock.close(fds[0]);
+    defer sock.close(fds[1]);
+    var display: Display = .{ .fd = fds[0], .base = 1, .window = 2, .gc = 3, .pixmap = 4, .depth = 24, .font_normal = 5, .font_bold = 6 };
+    var p: Player = .{ .alloc = t.allocator, .io = t.io, .dir = .cwd(), .settings = .{ .path = "" }, .seeking = .{ .rate = 44100, .length = 44100 * 10 }, .position = 44100 };
+    var app: App = .{ .display = &display, .p = &p, .v = .{ .alloc = t.allocator, .tracks = &.{} }, .folder = "" };
+    try app.updateProgress();
+    const rail = Layout.make(&display).progressBar().rail;
+    var requests: usize = 0;
+    while (true) {
+        var request: [128]u8 = undefined;
+        try sock.read(fds[1], request[0..4]);
+        const size = @as(usize, X.u16at(&request, 2)) * 4;
+        try t.expect(size <= request.len);
+        try sock.read(fds[1], request[4..size]);
+        requests += 1;
+        switch (request[0]) {
+            56 => {}, // ChangeGC
+            70, 75 => try t.expect(X.u16at(&request, 14) >= rail.y),
+            62 => {
+                try t.expectEqual(rail.x, X.u16at(&request, 16));
+                try t.expectEqual(rail.y, X.u16at(&request, 18));
+                try t.expectEqual(rail.w, X.u16at(&request, 24));
+                break;
+            },
+            else => return error.UnexpectedRedraw,
+        }
+    }
+    try t.expect(requests <= 12);
 }

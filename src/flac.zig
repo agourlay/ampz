@@ -364,7 +364,10 @@ pub const Flac = struct {
         errdefer song.frames.deinit(alloc);
         try song.indexNext();
         if (song.length == 0) {
-            while (song.next_offset < data.len) try song.indexNext();
+            while (song.next_offset < data.len) {
+                try io.checkCancel();
+                try song.indexNext();
+            }
             song.length = song.indexed;
         }
         return song;
@@ -403,6 +406,15 @@ pub const Flac = struct {
         s.cached = ordinal;
         s.indexed = samples;
         s.next_offset = end;
+    }
+
+    pub fn prepareSeek(s: *Flac, io: std.Io, position: usize) !void {
+        if (position >= s.length) return error.InvalidFrameRange;
+        while (position >= s.indexed) {
+            try io.checkCancel();
+            try s.indexNext();
+        }
+        _ = try s.frameAt(position);
     }
 
     fn frameAt(s: *Flac, pos: usize) !Entry {

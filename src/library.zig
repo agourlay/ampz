@@ -33,10 +33,15 @@ pub const Track = struct {
     }
 };
 pub fn scan(alloc: Allocator, io: std.Io, dir: std.Io.Dir) ![]Track {
+    return scanWhile(alloc, io, dir, null);
+}
+
+pub fn scanWhile(alloc: Allocator, io: std.Io, dir: std.Io.Dir, stopping: ?*const std.atomic.Value(bool)) ![]Track {
     var tracks: std.ArrayList(Track) = .empty;
     var walker = try dir.walk(alloc);
     defer walker.deinit();
     while (true) {
+        if (stopping) |flag| if (flag.load(.acquire)) return error.Canceled;
         const entry = (walker.next(io) catch |err| switch (err) {
             error.AccessDenied, error.FileNotFound => continue,
             else => return err,

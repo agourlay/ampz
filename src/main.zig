@@ -1,6 +1,5 @@
 const std = @import("std");
 const config = @import("config.zig");
-const library = @import("library.zig");
 const pulse = @import("pulse.zig");
 const x11 = @import("x11.zig");
 const Player = @import("player.zig").Player;
@@ -65,10 +64,9 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     };
     defer display.close();
-    const tracks = try library.scan(init.arena.allocator(), init.io, dir);
     var player: Player = .{ .alloc = init.gpa, .io = init.io, .dir = dir, .settings = try pulse.Settings.init(init) };
     defer player.stop();
-    try ui.run(init.gpa, &display, tracks, folder, &player);
+    try ui.run(init.gpa, &display, folder, &player);
 }
 test {
     _ = @import("parser_fuzz.zig");

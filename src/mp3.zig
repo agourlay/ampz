@@ -534,7 +534,12 @@ pub fn withoutTrailingTags(data: []const u8) []const u8 {
 
 pub const Frame = struct { h: Header, bytes: []const u8 };
 pub fn next(data: []const u8, offset: *usize) ?Frame {
+    return nextCancelable(data, offset, null) catch unreachable;
+}
+
+pub fn nextCancelable(data: []const u8, offset: *usize, io: ?std.Io) !?Frame {
     while (offset.* < data.len) : (offset.* += 1) {
+        if (offset.* % 65536 == 0) if (io) |task| try task.checkCancel();
         const rest = data[offset.*..];
         const h = Header.parse(rest) orelse continue;
         if (h.size > rest.len or h.size < h.dataStart()) continue;
