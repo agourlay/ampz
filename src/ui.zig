@@ -25,12 +25,28 @@ const play_button: Rect = .{ .x = 51, .y = 19, .w = 44, .h = 44 };
 const next_button: Rect = .{ .x = 108, .y = 34, .w = 16, .h = 14 };
 
 fn scalePosition(position: usize, from: usize, to: usize) usize {
-    return @intCast(std.math.mulWide(usize, position, to) / from);
+    // Round to the nearest pixel when drawing and the nearest value when clicking.
+    return @intCast((std.math.mulWide(usize, position, to) + from / 2) / from);
 }
+
+const Slider = struct {
+    rail: Rect,
+    hit_area: Rect,
+
+    fn xAt(s: Slider, value: usize, maximum: usize) usize {
+        return s.rail.x + scalePosition(value, maximum, s.rail.w - 1);
+    }
+
+    fn valueAt(s: Slider, x: usize, y: usize, maximum: usize) ?usize {
+        if (!s.hit_area.hit(x, y, 0)) return null;
+        const span = s.rail.w - 1;
+        return scalePosition(@min(x -| s.rail.x, span), span, maximum);
+    }
+};
 
 test "progress and seek scale at full sample precision" {
     const samples = 4 * 60 * 44100;
-    try std.testing.expectEqual(462, scalePosition(samples * 3 / 4, samples, 617));
+    try std.testing.expectEqual(463, scalePosition(samples * 3 / 4, samples, 617));
     try std.testing.expectEqual(10566846, scalePosition(616, 617, samples));
     try std.testing.expectEqual(samples, scalePosition(617, 617, samples));
     try std.testing.expectEqual(617, scalePosition(std.math.maxInt(usize), std.math.maxInt(usize), 617));
@@ -67,10 +83,51 @@ const Layout = struct {
     fn searchBox(l: Layout) Rect {
         return .{ .x = 125, .y = 10, .w = @min(440, l.w - 235), .h = 33 };
     }
+    fn progressBar(l: Layout) Slider {
+        const left = 151;
+        const rail: Rect = .{ .x = left, .y = l.bottom + 50, .w = l.w - 132 - left + 1, .h = 3 };
+        return .{ .rail = rail, .hit_area = .{ .x = rail.x, .y = rail.y - 6, .w = rail.w, .h = 18 } };
+    }
+    fn volumeSlider(l: Layout) Slider {
+        const rail: Rect = .{ .x = l.w - 99, .y = l.bottom + 49, .w = 78, .h = 3 };
+        return .{ .rail = rail, .hit_area = .{ .x = rail.x - 9, .y = rail.y - 8, .w = rail.w + 17, .h = 18 } };
+    }
     fn rows(l: Layout, p: Pane) usize {
         return ((if (p == .artists) l.split else l.bottom) - l.start(p)) / row_h;
     }
 };
+test "slider endpoints and click targets follow the window size" {
+    const t = std.testing;
+    var display: Display = undefined;
+    for ([_][2]u16{ .{ 560, 420 }, .{ 900, 600 }, .{ 1280, 800 } }) |size| {
+        display.width = size[0];
+        display.height = size[1];
+        const layout = Layout.make(&display);
+        const progress = layout.progressBar();
+        const volume = layout.volumeSlider();
+        for ([_]Slider{ progress, volume }, [_]usize{ 10_584_000, 100 }) |slider, maximum| {
+            const first = slider.rail.x;
+            const last = first + slider.rail.w - 1;
+            const y = slider.rail.y;
+            try t.expectEqual(first, slider.xAt(0, maximum));
+            try t.expectEqual(last, slider.xAt(maximum, maximum));
+            try t.expectEqual(0, slider.valueAt(first, y, maximum).?);
+            try t.expectEqual(maximum, slider.valueAt(last, y, maximum).?);
+            for (first..last + 1) |x| {
+                const value = slider.valueAt(x, y, maximum).?;
+                try t.expectEqual(x, slider.xAt(value, maximum));
+            }
+            try t.expect(slider.valueAt(first, slider.hit_area.y - 1, maximum) == null);
+            try t.expect(slider.valueAt(last, slider.hit_area.y + slider.hit_area.h, maximum) == null);
+        }
+        try t.expect(progress.valueAt(progress.rail.x - 1, progress.rail.y, 100) == null);
+        try t.expect(progress.valueAt(progress.rail.x + progress.rail.w, progress.rail.y, 100) == null);
+        // The volume thumb extends beyond the rail at either end.
+        try t.expectEqual(0, volume.valueAt(volume.rail.x - 5, volume.rail.y, 100).?);
+        try t.expectEqual(100, volume.valueAt(volume.rail.x + volume.rail.w + 3, volume.rail.y, 100).?);
+    }
+}
+
 fn byName(_: void, a: []const u8, b: []const u8) bool {
     return std.ascii.lessThanIgnoreCase(a, b);
 }
@@ -322,23 +379,27 @@ const App = struct {
         try d.glyph(.right, next_button.x, y + next_button.y, 12, next_button.h, theme.text, theme.chrome);
         try d.glyph(.capsule, next_button.x + 13, y + next_button.y, 3, next_button.h, theme.text, theme.chrome);
         const track = if (a.p.track) |id| &v.tracks[id] else if (v.visible.items.len != 0) &v.tracks[v.visible.items[v.selected]] else null;
-        const end = l.w - 132;
+        const progress = l.progressBar();
+        const rail = progress.rail;
         const name = if (a.message.len > 0) a.message else if (track) |t| t.title else "No track selected";
-        try d.label(151, y + 24, end - 151, if (a.message.len > 0) theme.accent else theme.text, .bold, name);
-        if (track) |t| try d.label(151, y + 41, end - 151, theme.muted, .normal, t.artist);
+        try d.label(rail.x, y + 24, rail.w, if (a.message.len > 0) theme.accent else theme.text, .bold, name);
+        if (track) |t| try d.label(rail.x, y + 41, rail.w, theme.muted, .normal, t.artist);
         const song = a.p.song;
         const elapsed = if (song) |s| a.p.position / s.rate() else 0;
         const length = if (song) |s| s.length() / s.rate() else 0;
         const clock = try std.fmt.bufPrint(&buf, "{d}:{d:0>2} / {d}:{d:0>2}", .{ elapsed / 60, elapsed % 60, length / 60, length % 60 });
-        try d.label(end - @min(end - 151, clock.len * 6), y + 70, clock.len * 6, theme.muted, .normal, clock);
-        try d.rect(151, y + 50, end - 151, 3, theme.slider_rail);
-        if (song) |s| try d.rect(151, y + 50, scalePosition(a.p.position, s.length(), end - 151), 3, theme.accent);
-        try d.label(l.w - 99, y + 34, 90, theme.muted, .normal, "Volume");
-        const filled = 77 * a.p.volume / 100;
-        const thumb = l.w - 99 + filled;
-        try d.rect(l.w - 99, y + 49, filled -| 4, 3, theme.accent);
-        try d.rect(thumb + 4, y + 49, (77 - filled) -| 4, 3, theme.slider_rail);
-        try d.glyph(.capsule, thumb - 5, y + 45, 10, 10, theme.accent, theme.chrome);
+        try d.label(rail.x + (rail.w -| clock.len * 6), y + 70, clock.len * 6, theme.muted, .normal, clock);
+        try d.rect(rail.x, rail.y, rail.w, rail.h, theme.slider_rail);
+        if (song) |s| {
+            if (a.p.position > 0) try d.rect(rail.x, rail.y, progress.xAt(a.p.position, s.length()) - rail.x + 1, rail.h, theme.accent);
+        }
+        const volume = l.volumeSlider();
+        const volume_rail = volume.rail;
+        try d.label(volume_rail.x, y + 34, 90, theme.muted, .normal, "Volume");
+        const thumb = volume.xAt(a.p.volume, 100);
+        try d.rect(volume_rail.x, volume_rail.y, (thumb - volume_rail.x) -| 4, volume_rail.h, theme.accent);
+        try d.rect(thumb + 4, volume_rail.y, (volume_rail.x + volume_rail.w) -| (thumb + 4), volume_rail.h, theme.slider_rail);
+        try d.glyph(.capsule, thumb - 5, volume_rail.y - 4, 10, 10, theme.accent, theme.chrome);
         try d.present();
         a.dirty = false;
     }
@@ -365,17 +426,16 @@ const App = struct {
         if (y >= l.bottom) {
             if (button != 1) return;
             const dy = y - l.bottom;
-            const volume: Rect = .{ .x = l.w - 104, .y = 45, .w = 87, .h = 10 };
             if (previous_button.hit(x, dy, 6)) {
                 a.step(false);
             } else if (play_button.hit(x, dy, 4)) {
                 a.toggle();
             } else if (next_button.hit(x, dy, 6)) {
                 a.step(true);
-            } else if (volume.hit(x, dy, 4)) {
-                a.p.volume = @min(100, (x -| (l.w - 99)) * 100 / 77);
-            } else if (x >= 151 and x <= l.w - 132 and y >= l.bottom + 44 and y < l.bottom + 62) {
-                if (a.p.song) |song| a.seek(scalePosition(x - 151, l.w - 132 - 151, song.length()));
+            } else if (l.volumeSlider().valueAt(x, y, 100)) |value| {
+                a.p.volume = value;
+            } else if (a.p.song) |song| {
+                if (l.progressBar().valueAt(x, y, song.length())) |target| a.seek(target);
             }
             return;
         }
