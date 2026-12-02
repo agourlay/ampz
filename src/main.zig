@@ -11,7 +11,7 @@ const usage =
     \\       ampz --set-music-dir MUSIC_FOLDER
     \\       ampz --license
     \\
-    \\Open a folder and its subfolders as an MP3 library.
+    \\Open a folder and its subfolders as an MP3 and WAV library.
     \\Save a preferred folder with --set-music-dir. A folder argument overrides
     \\AMPZ_MUSIC_DIR and the saved preference for the current launch.
     \\

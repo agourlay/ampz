@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/%E2%9C%A8-AI%20generated-7057a3" alt="AI generated">
 </p>
 
-ampz is a Linux MP3 player written from scratch in Zig with zero third-party dependencies. It scans a music folder and its subfolders, lets you browse by artist and album, and plays the filtered tracks in order.
+ampz is a Linux MP3 and WAV player written from scratch in Zig with zero third-party dependencies. It scans a music folder and its subfolders, lets you browse by artist and album, and plays the filtered tracks in order.
 
 ## Download and play
 
@@ -30,7 +30,7 @@ chmod +x ampz
 
 ## Library and controls
 
-ampz reads ID3v1 and ID3v2 tags. For untagged files, it takes the artist, album, and title from `Artist/Album/Title.mp3`. Each credited ID3v2.4 artist is searchable. Track names support Japanese text and color emoji.
+ampz reads ID3v1 and ID3v2 tags from MP3 files. For WAV files and untagged MP3s, it takes the artist, album, and title from the folder and file names, such as `Artist/Album/Title.wav`. Each credited ID3v2.4 artist is searchable. Track names support Japanese text and color emoji.
 
 Search narrows the current artist and album selection as you type. Words can match different fields in any order. For example, `quartet live` can match “City Quartet” in the artist field and “Live Sessions” in the album field. Search also covers titles and relative paths. ASCII letters match regardless of case.
 
@@ -46,7 +46,9 @@ Search narrows the current artist and album selection as you type. Words can mat
 | Seek | Click the progress bar or press Left or Right to skip five seconds |
 | Quit | Q or Escape outside search |
 
-The decoder supports mono and stereo MPEG-1, MPEG-2, and MPEG-2.5 Layer III at indexed constant or variable bitrates. Free-format MP3s are unsupported.
+WAV playback supports 16-bit little-endian PCM in mono or stereo, including extensible PCM headers.
+
+The MP3 decoder supports mono and stereo MPEG-1, MPEG-2, and MPEG-2.5 Layer III at indexed constant or variable bitrates. Free-format MP3s are unsupported.
 
 ## Configuration
 

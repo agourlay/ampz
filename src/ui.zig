@@ -175,6 +175,8 @@ const App = struct {
             error.ConnectionFailed, error.SocketUnavailable => "Cannot reach the sound server",
             error.SoundRequestRejected => "Sound server refused playback",
             error.NoLayerIIIFrames => "No supported MP3 frames in this file",
+            error.InvalidWav => "Invalid or incomplete WAV file",
+            error.UnsupportedWavFormat => "WAV playback requires 16-bit mono or stereo PCM",
             error.FileNotFound => "Track file is missing",
             else => @errorName(err),
         };
@@ -304,7 +306,7 @@ const App = struct {
             try d.label(album_x, y + 20, l.w - album_x - 12, theme.muted, .normal, t.album);
             try d.rect(l.side, y + row_h - 1, l.w - l.side, 1, theme.divider);
         }
-        if (v.visible.items.len == 0) try d.label(tx, l.start(.tracks) + 35, content, theme.muted, .normal, if (v.tracks.len == 0) "No MP3 files in this folder." else "No tracks match the current filters.");
+        if (v.visible.items.len == 0) try d.label(tx, l.start(.tracks) + 35, content, theme.muted, .normal, if (v.tracks.len == 0) "No MP3 or WAV files in this folder." else "No tracks match the current filters.");
         const y = l.bottom;
         try d.rect(0, y, l.w, 84, theme.chrome);
         try d.glyph(.left, previous_button.x + 4, y + previous_button.y, 12, previous_button.h, theme.text, theme.chrome);
@@ -322,12 +324,12 @@ const App = struct {
         try d.label(151, y + 24, end - 151, if (a.message.len > 0) theme.accent else theme.text, .bold, name);
         if (track) |t| try d.label(151, y + 41, end - 151, theme.muted, .normal, t.artist);
         const song = a.p.song;
-        const elapsed = if (song) |s| a.p.position / s.format.rate else 0;
-        const length = if (song) |s| s.length / s.format.rate else 0;
+        const elapsed = if (song) |s| a.p.position / s.rate() else 0;
+        const length = if (song) |s| s.length() / s.rate() else 0;
         const clock = try std.fmt.bufPrint(&buf, "{d}:{d:0>2} / {d}:{d:0>2}", .{ elapsed / 60, elapsed % 60, length / 60, length % 60 });
         try d.label(end - @min(end - 151, clock.len * 6), y + 70, clock.len * 6, theme.muted, .normal, clock);
         try d.rect(151, y + 50, end - 151, 3, theme.slider_rail);
-        if (song) |s| try d.rect(151, y + 50, scalePosition(a.p.position, s.length, end - 151), 3, theme.accent);
+        if (song) |s| try d.rect(151, y + 50, scalePosition(a.p.position, s.length(), end - 151), 3, theme.accent);
         try d.label(l.w - 99, y + 34, 90, theme.muted, .normal, "Volume");
         const filled = 77 * a.p.volume / 100;
         const thumb = l.w - 99 + filled;
@@ -370,7 +372,7 @@ const App = struct {
             } else if (volume.hit(x, dy, 4)) {
                 a.p.volume = @min(100, (x -| (l.w - 99)) * 100 / 77);
             } else if (x >= 151 and x <= l.w - 132 and y >= l.bottom + 44 and y < l.bottom + 62) {
-                if (a.p.song) |song| a.seek(scalePosition(x - 151, l.w - 132 - 151, song.length));
+                if (a.p.song) |song| a.seek(scalePosition(x - 151, l.w - 132 - 151, song.length()));
             }
             return;
         }
@@ -458,8 +460,8 @@ const App = struct {
                 a.v.reveal(l);
             },
             0xff51, 0xff53 => if (a.p.song) |s| {
-                const delta = s.format.rate * 5;
-                a.seek(if (sym == 0xff51) a.p.position -| delta else a.p.position + delta);
+                const delta = @as(usize, s.rate()) *| 5;
+                a.seek(if (sym == 0xff51) a.p.position -| delta else a.p.position +| delta);
             },
             else => {},
         }
@@ -526,10 +528,10 @@ pub fn run(init: std.process.Init, display: *Display, tracks: []const Track, fol
     try app.v.names("album", &app.v.albums);
     try app.v.filter();
     while (true) {
-        const prev_seconds = if (player.song) |s| player.position / s.format.rate else 0;
+        const prev_seconds = if (player.song) |s| player.position / s.rate() else 0;
         player.pump() catch |err| app.failed(err);
         if (player.song) |s| {
-            if (player.position / s.format.rate != prev_seconds) app.dirty = true;
+            if (player.position / s.rate() != prev_seconds) app.dirty = true;
         }
         if (player.stream) |stream| {
             if (stream.finished and !player.paused) {

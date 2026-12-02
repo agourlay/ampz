@@ -27,6 +27,24 @@ const Packet = struct {
         p.bytes(s);
         p.byte(0);
     }
+    fn channelMap(p: *Packet, count: u8, speaker_mask: u18) void {
+        p.bytes(&.{ 'm', count });
+        if (speaker_mask == 0) {
+            if (count == 1) p.byte(0) else p.bytes(&.{ 1, 2 });
+            return;
+        }
+        // PulseAudio channel positions in WAVE speaker-mask bit order.
+        const positions = [_]u8{
+            1, 2, 3, 7, 5, 6, 8, 9, 4, 10, 11, // front, LFE, back, wide, back center, side
+            44, 45, 47, 46, 48, 50, 49, // top center, top front L/C/R, top back L/C/R
+        };
+        std.debug.assert(@popCount(speaker_mask) == count);
+        var rest = speaker_mask;
+        while (rest != 0) {
+            p.byte(positions[@ctz(rest)]);
+            rest &= rest - 1;
+        }
+    }
     fn init(cmd: Command, tag: u32) Packet {
         var p: Packet = .{};
         p.uint(@backingInt(cmd));
@@ -37,6 +55,19 @@ const Packet = struct {
         try sendPacket(fd, control, p.buf[0..p.len]);
     }
 };
+test "playback channel map preserves WAVE speaker order and defaults" {
+    for ([_]struct { count: u8, mask: u18, expected: []const u8 }{
+        .{ .count = 1, .mask = 0, .expected = "m\x01\x00" },
+        .{ .count = 2, .mask = 0, .expected = "m\x02\x01\x02" },
+        .{ .count = 1, .mask = 1, .expected = "m\x01\x01" }, // front left
+        .{ .count = 2, .mask = 0x30, .expected = "m\x02\x05\x06" }, // back left and right
+        .{ .count = 2, .mask = 0xc000, .expected = "m\x02\x2e\x30" }, // top front right and top back left
+    }) |case| {
+        var packet: Packet = .{};
+        packet.channelMap(case.count, case.mask);
+        try std.testing.expectEqualSlices(u8, case.expected, packet.buf[0..packet.len]);
+    }
+}
 fn sendPacket(fd: socket.Fd, channel: u32, payload: []const u8) !void {
     var header: [20]u8 = @splat(0);
     std.mem.writeInt(u32, header[0..4], @intCast(payload.len), .big);
@@ -105,7 +136,7 @@ pub const Stream = struct {
     finished: bool = false,
     drain_tag: ?u32 = null,
     sequence: u32 = 4,
-    pub fn open(settings: *const Settings, rate: u32, channels: usize) !Stream {
+    pub fn open(settings: *const Settings, rate: u32, channels: usize, speaker_mask: u18) !Stream {
         const fd = try socket.connect(settings.path);
         errdefer socket.close(fd);
         var auth = Packet.init(.auth, 1);
@@ -124,11 +155,10 @@ pub const Stream = struct {
         const count: u8 = @intCast(channels);
         create.bytes(&.{ 'a', 3, count });
         create.raw(rate); // PA_SAMPLE_S16LE
-        create.bytes(&.{ 'm', count });
-        if (count == 1) create.byte(0) else create.bytes(&.{ 1, 2 });
+        create.channelMap(count, speaker_mask);
         create.uint(control);
         create.byte('N'); // default sink
-        const chunk = rate / 25 * count * 2;
+        const chunk = @max(1, rate / 25) * count * 2;
         create.uint(chunk * 8);
         create.byte('0');
         create.uint(chunk * 4);

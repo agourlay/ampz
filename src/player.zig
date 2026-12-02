@@ -1,5 +1,6 @@
 const std = @import("std");
 const mp3 = @import("mp3.zig");
+const Wav = @import("wav.zig").Wav;
 const pulse = @import("pulse.zig");
 
 const Trimming = struct { lead: usize = 0, tail: usize = 0 };
@@ -29,13 +30,13 @@ fn xingAt(bytes: []const u8) ?Trimming {
     return .{ .lead = (gap >> 12) + 529, .tail = (gap & 4095) -| 529 };
 }
 
-pub const Song = struct {
+const Mp3Song = struct {
     data: []const u8,
     frames: []usize,
     format: mp3.Header,
     lead: usize,
     length: usize,
-    pub fn load(alloc: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8) !Song {
+    pub fn load(alloc: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8) !Mp3Song {
         const data = try dir.readFileAlloc(io, path, alloc, .unlimited);
         errdefer alloc.free(data);
         var frames: std.ArrayList(usize) = .empty;
@@ -54,11 +55,11 @@ pub const Song = struct {
         if (total <= gap.lead + gap.tail) return error.EmptyTrack;
         return .{ .data = data, .frames = try frames.toOwnedSlice(alloc), .format = first.h, .lead = gap.lead, .length = total - gap.lead - gap.tail };
     }
-    pub fn deinit(s: *Song, alloc: std.mem.Allocator) void {
+    pub fn deinit(s: *Mp3Song, alloc: std.mem.Allocator) void {
         alloc.free(s.data);
         alloc.free(s.frames);
     }
-    fn prime(s: *const Song, frame: usize, d: *mp3.Decoder, buf: *[2304]i16) !void {
+    fn prime(s: *const Mp3Song, frame: usize, d: *mp3.Decoder, buf: *[2304]i16) !void {
         d.* = .{};
         // Two complete frames rebuild the hybrid overlap and synthesis history.
         const first = frame -| 2;
@@ -76,10 +77,40 @@ pub const Song = struct {
         @memmove(d.reservoir[0..d.available], d.reservoir[remaining..]);
         for (first..frame) |i| try s.decode(i, d, buf);
     }
-    fn decode(s: *const Song, i: usize, d: *mp3.Decoder, buf: *[2304]i16) !void {
+    fn decode(s: *const Mp3Song, i: usize, d: *mp3.Decoder, buf: *[2304]i16) !void {
         const bytes = s.data[s.frames[i]..];
         const h = mp3.Header.parse(bytes).?;
         _ = try d.decode(h, bytes[0..h.size], buf);
+    }
+};
+pub const Song = union(enum) {
+    mp3: Mp3Song,
+    wav: Wav,
+
+    pub fn load(alloc: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8) !Song {
+        if (std.ascii.eqlIgnoreCase(std.fs.path.extension(path), ".wav")) return .{ .wav = try Wav.open(io, dir, path) };
+        return .{ .mp3 = try Mp3Song.load(alloc, io, dir, path) };
+    }
+    pub fn deinit(s: *Song, alloc: std.mem.Allocator) void {
+        switch (s.*) {
+            .mp3 => |*track| track.deinit(alloc),
+            .wav => |track| track.close(),
+        }
+    }
+    pub fn rate(s: *const Song) u32 {
+        return switch (s.*) {
+            inline else => |track| track.format.rate,
+        };
+    }
+    fn channels(s: *const Song) usize {
+        return switch (s.*) {
+            inline else => |track| track.format.channels,
+        };
+    }
+    pub fn length(s: *const Song) usize {
+        return switch (s.*) {
+            inline else => |track| track.length,
+        };
     }
 };
 pub const Player = struct {
@@ -119,10 +150,13 @@ pub const Player = struct {
         p.stream = null;
         p.decoded_frame = null;
         errdefer p.stop();
-        p.position = @min(target, song.length - 1);
-        const frame = (p.position + song.lead) / song.format.samples();
-        try song.prime(frame, &p.decoder, &p.buffer);
-        p.stream = try pulse.Stream.open(&p.settings, song.format.rate, song.format.channels);
+        p.position = @min(target, song.length() - 1);
+        if (song == .mp3) {
+            const track = &song.mp3;
+            try track.prime((p.position + track.lead) / track.format.samples(), &p.decoder, &p.buffer);
+        }
+        const speaker_mask = if (song == .wav) song.wav.format.speaker_mask else 0;
+        p.stream = try pulse.Stream.open(&p.settings, song.rate(), song.channels(), speaker_mask);
         if (p.paused) try p.stream.?.pause(true);
     }
     pub fn toggle(p: *Player) !void {
@@ -135,26 +169,36 @@ pub const Player = struct {
         const song = p.song orelse return;
         const s = if (p.stream) |*stream| stream else return;
         if (p.paused or s.drain_tag != null) return;
-        const ch = song.format.channels;
-        const per = song.format.samples();
-        while (s.credit >= ch * 2 and p.position < song.length) {
-            const pos = p.position + song.lead;
-            const i = pos / per;
-            if (p.decoded_frame != i) {
-                try song.decode(i, &p.decoder, &p.buffer);
-                p.decoded_frame = i;
-            }
-            const n = @min(s.credit / (2 * ch), per - pos % per, song.length - p.position);
-            const raw = p.buffer[(pos % per) * ch ..][0 .. n * ch];
+        const ch = song.channels();
+        while (s.credit >= ch * 2 and p.position < song.length()) {
+            const n = @min(s.credit / (2 * ch), song.length() - p.position, p.buffer.len / ch);
+            const raw = switch (song) {
+                .wav => |track| blk: {
+                    const samples = p.buffer[0 .. n * ch];
+                    try track.read(p.position, samples);
+                    break :blk samples;
+                },
+                .mp3 => |track| blk: {
+                    const per = track.format.samples();
+                    const pos = p.position + track.lead;
+                    const i = pos / per;
+                    if (p.decoded_frame != i) {
+                        try track.decode(i, &p.decoder, &p.buffer);
+                        p.decoded_frame = i;
+                    }
+                    const offset = pos % per;
+                    break :blk p.buffer[offset * ch ..][0 .. @min(n, per - offset) * ch];
+                },
+            };
             var bytes: [4608]u8 = undefined;
             for (raw, 0..) |sample, k| {
                 const scaled = @divTrunc(@as(i32, sample) * @as(i32, @intCast(p.volume)), 100);
                 std.mem.writeInt(i16, bytes[k * 2 ..][0..2], @intCast(scaled), .little);
             }
             try s.write(bytes[0 .. raw.len * 2]);
-            p.position += n;
+            p.position += raw.len / ch;
         }
-        if (p.position == song.length) try s.drain();
+        if (p.position == song.length()) try s.drain();
     }
 };
 
@@ -177,7 +221,7 @@ test "tagged folder to trimmed mono and stereo PCM" {
     for (tracks, 0..) |track, j| {
         try std.testing.expectEqualStrings("ampz", track.artist);
         try std.testing.expectEqualStrings("Test signals", track.album);
-        var song = try Song.load(std.testing.allocator, io, dir.dir, track.path);
+        var song = try Mp3Song.load(std.testing.allocator, io, dir.dir, track.path);
         defer song.deinit(std.testing.allocator);
         const length = song.length * song.format.channels;
         try std.testing.expectEqual(([_]usize{ 3040, 14112 })[j], length);
@@ -204,7 +248,7 @@ test "LAME CRC-protected Info frame preserves gapless length" {
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
     try dir.dir.writeFile(io, .{ .sub_path = "crc.mp3", .data = @embedFile("fixtures/crc.mp3") });
-    var song = try Song.load(std.testing.allocator, io, dir.dir, "crc.mp3");
+    var song = try Mp3Song.load(std.testing.allocator, io, dir.dir, "crc.mp3");
     defer song.deinit(std.testing.allocator);
     try std.testing.expect(song.format.crc);
     try std.testing.expectEqual(@as(usize, 4410), song.length);
@@ -227,7 +271,7 @@ test "stacked APEv2 and ID3v1 tags stay outside the audio frame index" {
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
     try dir.dir.writeFile(io, .{ .sub_path = "art.mp3", .data = stereo ++ header ++ item ++ footer ++ id3v1 });
-    var song = try Song.load(std.testing.allocator, io, dir.dir, "art.mp3");
+    var song = try Mp3Song.load(std.testing.allocator, io, dir.dir, "art.mp3");
     defer song.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 7056), song.length);
     try std.testing.expectEqualSlices(u8, &stereo, mp3.withoutTrailingTags(stereo ++ id3v1 ++ item ++ standalone_footer));
@@ -262,7 +306,7 @@ test "appended ID3v2.4 metadata with an embedded TAG marker is indexed once" {
     const tracks = try @import("library.zig").scan(alloc, io, dir.dir);
     try std.testing.expectEqualStrings("Evening session", tracks[0].title);
     try std.testing.expectEqualStrings("Artist", tracks[0].artist);
-    var song = try Song.load(std.testing.allocator, io, dir.dir, tracks[0].path);
+    var song = try Mp3Song.load(std.testing.allocator, io, dir.dir, tracks[0].path);
     defer song.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 3040), song.length);
 }
@@ -297,7 +341,7 @@ test "playback obeys byte credit, applies volume and drains once at the trimmed 
     var p: Player = .{ .alloc = std.testing.allocator, .io = io, .dir = dir.dir, .settings = .{ .path = "" }, .volume = 50 };
     defer p.stop();
     p.song = try Song.load(p.alloc, io, p.dir, "mono.mp3");
-    const song = &p.song.?;
+    const song = &p.song.?.mp3;
     for (0..song.lead / song.format.samples()) |i| try song.decode(i, &p.decoder, &p.buffer);
     const fds = try @import("test_socket.zig").pair();
     defer socket.close(fds[1]);
@@ -348,7 +392,7 @@ test "seeking in an 8 kbps stereo stream reproduces uninterrupted PCM" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "low.mp3", .data = @embedFile("fixtures/low-bitrate.mp3") });
-    var song = try Song.load(std.testing.allocator, std.testing.io, tmp.dir, "low.mp3");
+    var song = try Mp3Song.load(std.testing.allocator, std.testing.io, tmp.dir, "low.mp3");
     defer song.deinit(std.testing.allocator);
     var continuous: mp3.Decoder = .{};
     var seeking: mp3.Decoder = .{};
@@ -379,4 +423,44 @@ test "pause and resume remain available after all samples have been submitted" {
     try std.testing.expect(!p.paused);
     try std.testing.expectEqual(@as(?u32, 4), p.stream.?.drain_tag);
     try std.testing.expectEqual(7, p.stream.?.sequence);
+}
+
+test "WAV library track streams stereo PCM from a frame offset with volume and byte credit" {
+    const io = std.testing.io;
+    var dir = std.testing.tmpDir(.{ .iterate = true });
+    defer dir.cleanup();
+    const path = "Artist/Album/Evening.WaV";
+    const file = "RIFF\x46\x00\x00\x00WAVEJUNK\x01\x00\x00\x00x\x00" ++
+        "fmt \x10\x00\x00\x00\x01\x00\x02\x00\x44\xac\x00\x00\x10\xb1\x02\x00\x04\x00\x10\x00" ++
+        "data\x0c\x00\x00\x00\x01\x00\x02\x00\x00\x80\xfe\x7f\xf6\xff\x14\x00JUNK\x04\x00\x00\x00tail";
+    try dir.dir.createDirPath(io, "Artist/Album");
+    try dir.dir.writeFile(io, .{ .sub_path = path, .data = file });
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const tracks = try @import("library.zig").scan(arena.allocator(), io, dir.dir);
+    try std.testing.expectEqual(1, tracks.len);
+    try std.testing.expectEqualStrings("Artist", tracks[0].artist);
+    try std.testing.expectEqualStrings("Album", tracks[0].album);
+    try std.testing.expectEqualStrings("Evening", tracks[0].title);
+
+    var p: Player = .{ .alloc = std.testing.allocator, .io = io, .dir = dir.dir, .settings = .{ .path = "" }, .volume = 50 };
+    defer p.stop();
+    p.song = try Song.load(p.alloc, io, p.dir, tracks[0].path);
+    try std.testing.expectEqual(44100, p.song.?.rate());
+    try std.testing.expectEqual(3, p.song.?.length());
+    p.position = 1;
+    const socket = @import("socket.zig");
+    const fds = try @import("test_socket.zig").pair();
+    defer socket.close(fds[1]);
+    p.stream = .{ .fd = fds[0], .channel = 17, .credit = 7 };
+    for ([_][]const u8{ "\x00\xc0\xff\x3f", "\xfb\xff\x0a\x00" }, 0..) |expected, i| {
+        try p.pump();
+        try std.testing.expectEqual(2 + i, p.position);
+        var packet: [24]u8 = undefined;
+        try socket.read(fds[1], &packet);
+        try std.testing.expectEqual(4, std.mem.readInt(u32, packet[0..4], .big));
+        try std.testing.expectEqualSlices(u8, expected, packet[20..]);
+        p.stream.?.credit += 4;
+    }
+    try std.testing.expect(p.stream.?.drain_tag != null);
 }

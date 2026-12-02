@@ -40,14 +40,17 @@ pub fn scan(alloc: Allocator, io: std.Io, dir: std.Io.Dir) ![]Track {
             error.AccessDenied, error.FileNotFound => continue,
             else => return err,
         }) orelse break;
-        if (entry.kind != .file or !std.ascii.eqlIgnoreCase(std.fs.path.extension(entry.basename), ".mp3")) continue;
+        if (entry.kind != .file) continue;
+        const ext = std.fs.path.extension(entry.basename);
+        const is_mp3 = std.ascii.eqlIgnoreCase(ext, ".mp3");
+        if (!is_mp3 and !std.ascii.eqlIgnoreCase(ext, ".wav")) continue;
         const file = entry.dir.openFile(io, entry.basename, .{}) catch continue;
         defer file.close(io);
         const path = try alloc.dupe(u8, entry.path);
         const parent = std.fs.path.dirname(path) orelse "";
         const grandparent = std.fs.path.dirname(parent) orelse "";
         var track: Track = .{ .path = path, .title = std.fs.path.stem(path), .album = if (parent.len > 0) std.fs.path.basename(parent) else "Unknown album", .artist = if (grandparent.len > 0) std.fs.path.basename(grandparent) else "Unknown artist" };
-        try readTags(alloc, io, file, &track);
+        if (is_mp3) try readTags(alloc, io, file, &track);
         try tracks.append(alloc, track);
     }
     std.mem.sort(Track, tracks.items, {}, Track.less);
