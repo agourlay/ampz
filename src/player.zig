@@ -211,15 +211,15 @@ pub const Player = struct {
         const channels = song.channels();
         const format = song.outputFormat();
         const frame_bytes = channels * format.bytesPerSample();
-        var pcm: [2304]i32 = undefined;
+        var pcm: [pulse.Stream.max_samples_per_write]i32 = undefined;
         var bytes: [pcm.len * 4]u8 = undefined;
-        while (s.credit >= frame_bytes and p.position < song.length()) {
+        while (!s.wantsWrite() and s.credit >= frame_bytes and p.position < song.length()) {
             const frames = @min(s.credit / frame_bytes, song.length() - p.position, pcm.len / channels);
             const samples = try p.readSamples(song, pcm[0 .. frames * channels]);
             try s.write(encodePcm(format, p.volume, samples, &bytes));
             p.position += samples.len / channels;
         }
-        if (p.position == song.length()) try s.drain();
+        if (!s.wantsWrite() and p.position == song.length()) try s.drain();
     }
 };
 

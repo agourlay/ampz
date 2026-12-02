@@ -3,11 +3,11 @@ const std = @import("std");
 pub const linux = std.os.linux;
 pub const Fd = linux.fd_t;
 
-pub fn connect(path: []const u8) !Fd {
+pub fn connect(path: []const u8, flags: u32) !Fd {
     var addr: linux.sockaddr.un = .{ .path = @splat(0) };
     if (path.len == 0 or path.len >= addr.path.len) return error.InvalidSocketPath;
     @memcpy(addr.path[0..path.len], path);
-    const raw = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+    const raw = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | flags, 0);
     if (linux.errno(raw) != .SUCCESS) return error.SocketUnavailable;
     const fd: Fd = @intCast(raw);
     errdefer close(fd);

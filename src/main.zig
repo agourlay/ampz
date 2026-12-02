@@ -68,7 +68,7 @@ pub fn main(init: std.process.Init) !void {
     const tracks = try library.scan(init.arena.allocator(), init.io, dir);
     var player: Player = .{ .alloc = init.gpa, .io = init.io, .dir = dir, .settings = try pulse.Settings.init(init) };
     defer player.stop();
-    try ui.run(init, &display, tracks, folder, &player);
+    try ui.run(init.gpa, &display, tracks, folder, &player);
 }
 test {
     _ = @import("parser_fuzz.zig");

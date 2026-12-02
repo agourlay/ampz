@@ -261,7 +261,7 @@ pub const Display = struct {
         _ = std.fmt.parseInt(u16, number, 10) catch return error.InvalidDisplay;
         const screen = std.fmt.parseInt(u8, parts.next() orelse "0", 10) catch return error.InvalidDisplay;
         const path = try std.fmt.allocPrint(alloc, "/tmp/.X11-unix/X{s}", .{number});
-        const fd = sock.connect(path) catch return error.CannotConnectToDisplay;
+        const fd = sock.connect(path, 0) catch return error.CannotConnectToDisplay;
         errdefer sock.close(fd);
         const auth_path = env.get("XAUTHORITY") orelse try std.fs.path.join(alloc, &.{ env.get("HOME") orelse ".", ".Xauthority" });
         const data = std.Io.Dir.cwd().readFileAlloc(init.io, auth_path, alloc, .limited(1024 * 1024)) catch "";

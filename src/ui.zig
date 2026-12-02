@@ -582,11 +582,11 @@ const App = struct {
         return true;
     }
 };
-pub fn run(init: std.process.Init, display: *Display, tracks: []const Track, folder: []const u8, player: *Player) !void {
-    var app: App = .{ .display = display, .folder = folder, .p = player, .v = .{ .alloc = init.gpa, .tracks = tracks } };
-    defer app.v.artists.deinit(init.gpa);
-    defer app.v.albums.deinit(init.gpa);
-    defer app.v.visible.deinit(init.gpa);
+pub fn run(alloc: std.mem.Allocator, display: *Display, tracks: []const Track, folder: []const u8, player: *Player) !void {
+    var app: App = .{ .display = display, .folder = folder, .p = player, .v = .{ .alloc = alloc, .tracks = tracks } };
+    defer app.v.artists.deinit(alloc);
+    defer app.v.albums.deinit(alloc);
+    defer app.v.visible.deinit(alloc);
     try app.v.names("artist", &app.v.artists);
     try app.v.names("album", &app.v.albums);
     try app.v.filter();
@@ -596,14 +596,21 @@ pub fn run(init: std.process.Init, display: *Display, tracks: []const Track, fol
         if (player.song) |s| {
             if (player.position / s.rate() != prev_seconds) app.dirty = true;
         }
-        if (player.stream) |stream| {
+        if (player.stream) |*stream| {
             if (stream.finished and !player.paused) {
                 if (app.v.visible.items.len == 0) player.stop() else app.step(true);
                 app.dirty = true;
             }
         }
         if (app.dirty) try app.draw();
-        var fds = [_]sock.linux.pollfd{ .{ .fd = display.fd, .events = sock.linux.POLL.IN }, .{ .fd = if (player.stream) |s| s.fd else -1, .events = sock.linux.POLL.IN } };
+        var fds = [_]sock.linux.pollfd{
+            .{ .fd = display.fd, .events = sock.linux.POLL.IN },
+            .{ .fd = -1, .events = sock.linux.POLL.IN },
+        };
+        if (player.stream) |*s| {
+            fds[1].fd = s.fd;
+            if (s.wantsWrite()) fds[1].events |= sock.linux.POLL.OUT;
+        }
         const queued = display.pending.items.len != 0;
         const rc = sock.linux.poll(&fds, 2, if (queued) 0 else -1);
         switch (sock.linux.errno(rc)) {
@@ -611,7 +618,10 @@ pub fn run(init: std.process.Init, display: *Display, tracks: []const Track, fol
             .INTR => continue,
             else => return error.DesktopPollFailed,
         }
-        if (fds[1].revents != 0) {
+        if (fds[1].revents & sock.linux.POLL.OUT != 0) {
+            if (player.stream) |*s| s.flush() catch |err| app.failed(err);
+        }
+        if (fds[1].revents & (sock.linux.POLL.IN | sock.linux.POLL.ERR | sock.linux.POLL.HUP | sock.linux.POLL.NVAL) != 0) {
             if (player.stream) |*s| {
                 s.event() catch |err| app.failed(err);
             }
@@ -730,4 +740,34 @@ test "guest artist filter and search find a duet by either performer" {
     try view.pick(.artists, 1);
     try std.testing.expectEqualStrings("Duets", view.albums.items[0]);
     try std.testing.expectEqualSlices(usize, &.{0}, view.visible.items);
+}
+
+test "window processes quit while a sound reply is incomplete" {
+    const t = std.testing;
+    const packet = "\x00\x00\x00\x0a\xff\xff\xff\xff" ++ @as([12]u8, @splat(0)) ++
+        "L\x00\x00\x00\x02L\x00\x00\x00\x04";
+    for ([_]usize{ 7, 24 }) |split| {
+        const sound = try @import("test_socket.zig").pair();
+        defer sock.close(sound[1]);
+        var player: Player = .{ .alloc = t.allocator, .io = t.io, .dir = .cwd(), .settings = .{ .path = "" }, .stream = .{ .fd = sound[0], .channel = 1, .credit = 0, .drain_tag = 4 } };
+        defer player.stop();
+        try sock.write(sound[1], packet[0..split]);
+
+        const x11 = try @import("test_socket.zig").pair();
+        defer sock.close(x11[0]);
+        defer sock.close(x11[1]);
+        var display: Display = .{ .fd = x11[0], .base = 1, .window = 2, .gc = 3, .pixmap = 4, .depth = 24, .font_normal = 5, .font_bold = 6 };
+        display.keys[24][0] = 'q';
+        var quit: [32]u8 = @splat(0);
+        quit[0] = 2; // KeyPress
+        quit[1] = 24;
+        try sock.write(x11[1], &quit);
+        try run(t.allocator, &display, &.{}, "Music", &player);
+        try t.expect(player.stream != null and !player.stream.?.finished);
+        var audio_fd = [_]sock.linux.pollfd{.{ .fd = sound[0], .events = sock.linux.POLL.IN }};
+        try t.expectEqual(0, sock.linux.poll(&audio_fd, 1, 0)); // The loop consumed the prefix before quitting.
+        try sock.write(sound[1], packet[split..]);
+        try player.stream.?.event();
+        try t.expect(player.stream.?.finished);
+    }
 }

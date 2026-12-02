@@ -63,8 +63,8 @@ const Packet = struct {
         p.uint(tag);
         return p;
     }
-    fn send(p: *const Packet, fd: socket.Fd) !void {
-        try sendPacket(fd, control, p.buf[0..p.len]);
+    fn send(p: *const Packet, stream: *Stream) !void {
+        try stream.sendPacket(control, p.buf[0..p.len]);
     }
 };
 test "playback channel map preserves WAVE speaker order and defaults" {
@@ -80,35 +80,46 @@ test "playback channel map preserves WAVE speaker order and defaults" {
         try std.testing.expectEqualSlices(u8, case.expected, packet.buf[0..packet.len]);
     }
 }
-fn sendPacket(fd: socket.Fd, channel: u32, payload: []const u8) !void {
-    var header: [20]u8 = @splat(0);
-    std.mem.writeInt(u32, header[0..4], @intCast(payload.len), .big);
-    std.mem.writeInt(u32, header[4..8], channel, .big);
-    try socket.write(fd, &header);
-    try socket.write(fd, payload);
-}
 const Message = struct {
-    buf: [4096]u8 = undefined,
-    pos: usize = 0,
-    len: usize,
-    fn receive(fd: socket.Fd) !Message {
-        var header: [20]u8 = undefined;
-        try socket.read(fd, &header);
-        var msg: Message = .{ .len = std.mem.readInt(u32, header[0..4], .big) };
-        if (msg.len > msg.buf.len or std.mem.readInt(u32, header[4..8], .big) != control) return error.InvalidSoundReply;
-        try socket.read(fd, msg.buf[0..msg.len]);
-        return msg;
-    }
+    bytes: []const u8,
+
     fn uint(m: *Message) !u32 {
-        if (m.pos + 5 > m.len or m.buf[m.pos] != 'L') return error.InvalidSoundReply;
-        const v = std.mem.readInt(u32, m.buf[m.pos + 1 ..][0..4], .big);
-        m.pos += 5;
-        return v;
+        if (m.bytes.len < 5 or m.bytes[0] != 'L') return error.InvalidSoundReply;
+        const value = std.mem.readInt(u32, m.bytes[1..5], .big);
+        m.bytes = m.bytes[5..];
+        return value;
     }
-    fn reply(fd: socket.Fd, tag: u32) !Message {
-        var m = try receive(fd);
-        if (try m.uint() != @backingInt(Command.reply) or try m.uint() != tag) return error.SoundRequestRejected;
-        return m;
+};
+
+const Receiver = struct {
+    buf: [20 + 4096]u8 = undefined,
+    used: usize = 0,
+
+    fn fill(r: *Receiver, fd: socket.Fd, end: usize) !bool {
+        while (r.used < end) {
+            const dest = r.buf[r.used..end];
+            const n = socket.linux.recvfrom(fd, dest.ptr, dest.len, socket.linux.MSG.DONTWAIT, null, null);
+            switch (socket.linux.errno(n)) {
+                .SUCCESS => {
+                    if (n == 0) return error.Disconnected;
+                    r.used += n;
+                },
+                .INTR => continue,
+                .AGAIN => return false,
+                else => return error.ReadFailed,
+            }
+        }
+        return true;
+    }
+
+    fn receive(r: *Receiver, fd: socket.Fd) !?Message {
+        if (!try r.fill(fd, 20)) return null;
+        const len = std.mem.readInt(u32, r.buf[0..4], .big);
+        if (len > r.buf.len - 20 or std.mem.readInt(u32, r.buf[4..8], .big) != control) return error.InvalidSoundReply;
+        const end = 20 + len;
+        if (!try r.fill(fd, end)) return null;
+        r.used = 0;
+        return .{ .bytes = r.buf[20..end] };
     }
 };
 fn cookiePath(alloc: std.mem.Allocator, explicit: ?[]const u8, xdg: ?[]const u8, home: ?[]const u8) !?[]const u8 {
@@ -142,26 +153,30 @@ pub const Settings = struct {
     }
 };
 pub const Stream = struct {
+    pub const max_samples_per_write = 2304;
+
     fd: socket.Fd,
     channel: u32,
     credit: usize,
     finished: bool = false,
     drain_tag: ?u32 = null,
     sequence: u32 = 4,
+    receiver: Receiver = .{},
+    setup: enum(u32) { auth = 1, name = 2, create = 3, ready } = .ready,
+    create_packet: Packet = undefined,
+    pending_pause: ?bool = null,
+    // Keep one packet until the socket accepts its last byte.
+    outgoing: [20 + max_samples_per_write * 4]u8 = undefined,
+    write_pos: usize = 0,
+    write_len: usize = 0,
+
     pub fn open(settings: *const Settings, rate: u32, channels: usize, speaker_mask: u18, format: SampleFormat) !Stream {
-        const fd = try socket.connect(settings.path);
+        const fd = try socket.connect(settings.path, socket.linux.SOCK.NONBLOCK);
         errdefer socket.close(fd);
-        var auth = Packet.init(.auth, 1);
-        auth.uint(8);
-        auth.byte('x');
-        auth.raw(256);
-        auth.bytes(&settings.cookie);
-        try auth.send(fd);
-        _ = try Message.reply(fd, 1);
-        var name = Packet.init(.name, 2);
-        name.string("ampz");
-        try name.send(fd);
-        _ = try Message.reply(fd, 2);
+        return start(fd, settings, rate, channels, speaker_mask, format);
+    }
+
+    fn start(fd: socket.Fd, settings: *const Settings, rate: u32, channels: usize, speaker_mask: u18, format: SampleFormat) !Stream {
         var create = Packet.init(.create, 3);
         create.string("Music");
         const count: u8 = @intCast(channels);
@@ -179,19 +194,48 @@ pub const Stream = struct {
         create.uint(0);
         create.bytes(&.{ 'v', count });
         for (0..count) |_| create.raw(65536);
-        try create.send(fd);
-        var m = try Message.reply(fd, 3);
-        const channel = try m.uint();
-        _ = try m.uint();
-        return .{ .fd = fd, .channel = channel, .credit = try m.uint() };
+        var s: Stream = .{ .fd = fd, .channel = 0, .credit = 0, .setup = .auth, .create_packet = create };
+        var auth = Packet.init(.auth, 1);
+        auth.uint(8);
+        auth.byte('x');
+        auth.raw(256);
+        auth.bytes(&settings.cookie);
+        try auth.send(&s);
+        return s;
     }
+
     pub fn close(s: *Stream) void {
         socket.close(s.fd);
     }
+
     pub fn event(s: *Stream) !void {
-        var m = try Message.receive(s.fd);
-        const cmd: Command = @fromBackingInt(@intCast(try m.uint()));
+        var m = try s.receiver.receive(s.fd) orelse return;
+        const cmd: Command = @fromBackingInt(try m.uint());
         const tag = try m.uint();
+        if (s.setup != .ready) {
+            if (cmd != .reply or tag != @backingInt(s.setup)) return error.SoundRequestRejected;
+            switch (s.setup) {
+                .auth => {
+                    var name = Packet.init(.name, 2);
+                    name.string("ampz");
+                    try name.send(s);
+                    s.setup = .name;
+                },
+                .name => {
+                    try s.create_packet.send(s);
+                    s.setup = .create;
+                },
+                .create => {
+                    s.channel = try m.uint();
+                    _ = try m.uint();
+                    s.credit = try m.uint();
+                    s.setup = .ready;
+                    try s.flush();
+                },
+                .ready => unreachable,
+            }
+            return;
+        }
         switch (cmd) {
             .request => {
                 if (try m.uint() != s.channel) return error.InvalidSoundReply;
@@ -204,22 +248,64 @@ pub const Stream = struct {
             else => {},
         }
     }
+    pub fn wantsWrite(s: *const Stream) bool {
+        return s.write_pos < s.write_len;
+    }
+
+    fn sendPacket(s: *Stream, channel: u32, payload: []const u8) !void {
+        if (s.wantsWrite()) return error.InvalidSoundReply;
+        if (payload.len > s.outgoing.len - 20) return error.SoundPacketTooLarge;
+        s.outgoing[0..20].* = @splat(0);
+        std.mem.writeInt(u32, s.outgoing[0..4], @intCast(payload.len), .big);
+        std.mem.writeInt(u32, s.outgoing[4..8], channel, .big);
+        @memcpy(s.outgoing[20..][0..payload.len], payload);
+        s.write_pos = 0;
+        s.write_len = 20 + payload.len;
+        try s.flushBytes();
+    }
+
+    fn flushBytes(s: *Stream) !void {
+        while (s.wantsWrite()) {
+            const bytes = s.outgoing[s.write_pos..s.write_len];
+            const n = socket.linux.sendto(s.fd, bytes.ptr, bytes.len, socket.linux.MSG.DONTWAIT | socket.linux.MSG.NOSIGNAL, null, 0);
+            switch (socket.linux.errno(n)) {
+                .SUCCESS => {
+                    if (n == 0) return error.Disconnected;
+                    s.write_pos += n;
+                },
+                .INTR => continue,
+                .AGAIN => return,
+                else => return error.Disconnected,
+            }
+        }
+    }
+
+    pub fn flush(s: *Stream) !void {
+        try s.flushBytes();
+        if (s.pending_pause) |paused| try s.pause(paused);
+    }
+
     pub fn write(s: *Stream, bytes: []const u8) !void {
-        try sendPacket(s.fd, s.channel, bytes);
+        try s.sendPacket(s.channel, bytes);
         s.credit -= bytes.len;
     }
     pub fn pause(s: *Stream, paused: bool) !void {
+        if (s.setup != .ready or s.wantsWrite()) {
+            s.pending_pause = paused;
+            return;
+        }
+        s.pending_pause = null;
         var packet = Packet.init(.cork, s.sequence);
         s.sequence +%= 1;
         packet.uint(s.channel);
         packet.byte(if (paused) '1' else '0');
-        try packet.send(s.fd);
+        try packet.send(s);
     }
     pub fn drain(s: *Stream) !void {
         var packet = Packet.init(.drain, s.sequence);
         s.sequence +%= 1;
         packet.uint(s.channel);
-        try packet.send(s.fd);
+        try packet.send(s);
         s.drain_tag = s.sequence -% 1;
     }
 };
@@ -239,4 +325,90 @@ test "only the matching drain reply finishes the stream" {
     try socket.write(fds[1], reply_header ++ "L\x00\x00\x00\x02L\x00\x00\x00\x05");
     try stream.event();
     try std.testing.expect(stream.finished);
+}
+
+test "fragmented setup replies advance once and apply a pending pause to the assigned channel" {
+    const t = std.testing;
+    const fds = try @import("test_socket.zig").pair();
+    defer socket.close(fds[0]);
+    defer socket.close(fds[1]);
+    var s = try Stream.start(fds[0], &.{ .path = "" }, 48000, 2, 0, .float32le);
+    var peer: Receiver = .{};
+    try s.pause(true);
+
+    for ([_]Command{ .auth, .name, .create }, 1..) |cmd, i| {
+        var request = (try peer.receive(fds[1])).?;
+        try t.expectEqual(@backingInt(cmd), try request.uint());
+        try t.expectEqual(i, try request.uint());
+        var reply = Packet.init(.reply, @intCast(i));
+        if (cmd == .create) {
+            reply.uint(7);
+            reply.uint(0);
+            reply.uint(32);
+        }
+        var header: [20]u8 = @splat(0);
+        std.mem.writeInt(u32, header[0..4], @intCast(reply.len), .big);
+        std.mem.writeInt(u32, header[4..8], control, .big);
+        try socket.write(fds[1], header[0..3]);
+        try s.event();
+        try socket.write(fds[1], header[3..]);
+        try socket.write(fds[1], reply.buf[0 .. reply.len - 1]);
+        try s.event();
+        try t.expectEqual(0, s.credit);
+        try t.expect(try peer.receive(fds[1]) == null);
+        try socket.write(fds[1], reply.buf[reply.len - 1 .. reply.len]);
+        try s.event();
+    }
+    try t.expectEqual(32, s.credit);
+    var cork = (try peer.receive(fds[1])).?;
+    try t.expectEqual(@backingInt(Command.cork), try cork.uint());
+    try t.expectEqual(4, try cork.uint());
+    try t.expectEqual(7, try cork.uint());
+    try t.expectEqualSlices(u8, "1", cork.bytes);
+}
+
+test "disconnect during a partial sound reply is reported" {
+    const fds = try @import("test_socket.zig").pair();
+    defer socket.close(fds[0]);
+    var s: Stream = .{ .fd = fds[0], .channel = 1, .credit = 0 };
+    try socket.write(fds[1], &.{ 0, 0, 0, 10, 255 });
+    socket.close(fds[1]);
+    try std.testing.expectError(error.Disconnected, s.event());
+}
+
+test "a partial PCM write resumes before a pending pause" {
+    const t = std.testing;
+    const fds = try @import("test_socket.zig").pair();
+    defer socket.close(fds[0]);
+    defer socket.close(fds[1]);
+    const limit: u32 = 2048;
+    const rc = socket.linux.setsockopt(fds[0], socket.linux.SOL.SOCKET, socket.linux.SO.SNDBUF, std.mem.asBytes(&limit), @sizeOf(u32));
+    try t.expectEqual(socket.linux.E.SUCCESS, socket.linux.errno(rc));
+    // Distinct samples reveal a resumed write that repeats or skips part of the audio.
+    var pcm: [Stream.max_samples_per_write * 4]u8 = undefined;
+    for (0..Stream.max_samples_per_write) |i| {
+        std.mem.writeInt(u32, pcm[i * 4 ..][0..4], @intCast(i), .little);
+    }
+    var s: Stream = .{ .fd = fds[0], .channel = 7, .credit = pcm.len };
+    try s.write(&pcm);
+    try t.expect(s.wantsWrite());
+    try t.expectEqual(0, s.credit);
+    try s.pause(true);
+
+    var wire: [20 + pcm.len + 20 + 16]u8 = undefined;
+    var received: usize = 0;
+    while (s.wantsWrite()) {
+        const n = socket.linux.read(fds[1], wire[received..].ptr, wire.len - received);
+        try t.expect(socket.linux.errno(n) == .SUCCESS and n > 0);
+        received += n;
+        try s.flush();
+    }
+    try socket.read(fds[1], wire[received..]);
+    try t.expectEqual(pcm.len, std.mem.readInt(u32, wire[0..4], .big));
+    try t.expectEqual(7, std.mem.readInt(u32, wire[4..8], .big));
+    try t.expectEqualSlices(u8, &pcm, wire[20..][0..pcm.len]);
+    const cork = wire[20 + pcm.len ..];
+    try t.expectEqual(16, std.mem.readInt(u32, cork[0..4], .big));
+    try t.expectEqual(control, std.mem.readInt(u32, cork[4..8], .big));
+    try t.expectEqualSlices(u8, "L\x00\x00\x00\x29L\x00\x00\x00\x04L\x00\x00\x00\x071", cork[20..]);
 }
