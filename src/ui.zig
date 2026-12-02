@@ -15,6 +15,13 @@ const Rect = struct {
     w: usize,
     h: usize,
 
+    fn outline(r: Rect, d: *Display) !void {
+        try d.rect(r.x, r.y, r.w, 1, theme.focus_outline);
+        try d.rect(r.x, r.y + r.h - 1, r.w, 1, theme.focus_outline);
+        try d.rect(r.x, r.y, 1, r.h, theme.focus_outline);
+        try d.rect(r.x + r.w - 1, r.y, 1, r.h, theme.focus_outline);
+    }
+
     fn hit(r: Rect, x: usize, y: usize, padding: usize) bool {
         return x >= r.x -| padding and x < r.x + r.w + padding and
             y >= r.y -| padding and y < r.y + r.h + padding;
@@ -61,7 +68,19 @@ test "transport buttons accept clicks near their glyphs" {
     }
 }
 
-const Pane = enum(usize) { artists, albums, tracks };
+const Pane = enum {
+    artists,
+    albums,
+    tracks,
+
+    fn next(p: Pane, reverse: bool) Pane {
+        return switch (p) {
+            .artists => if (reverse) .tracks else .albums,
+            .albums => if (reverse) .artists else .tracks,
+            .tracks => if (reverse) .albums else .artists,
+        };
+    }
+};
 const Layout = struct {
     w: usize,
     h: usize,
@@ -91,6 +110,13 @@ const Layout = struct {
     fn volumeSlider(l: Layout) Slider {
         const rail: Rect = .{ .x = l.w - 99, .y = l.bottom + 49, .w = 78, .h = 3 };
         return .{ .rail = rail, .hit_area = .{ .x = rail.x - 9, .y = rail.y - 8, .w = rail.w + 17, .h = 18 } };
+    }
+    fn paneBounds(l: Layout, pane: Pane) Rect {
+        return switch (pane) {
+            .artists => .{ .x = 0, .y = header_h, .w = l.side, .h = l.split - header_h },
+            .albums => .{ .x = 0, .y = l.split, .w = l.side, .h = l.bottom - l.split },
+            .tracks => .{ .x = l.side, .y = header_h, .w = l.w - l.side, .h = l.bottom - header_h },
+        };
     }
     fn rows(l: Layout, p: Pane) usize {
         return ((if (p == .artists) l.split else l.bottom) - l.start(p)) / row_h;
@@ -140,8 +166,7 @@ const View = struct {
     query: search.Input = .{},
     artist: ?[]const u8 = null,
     album: ?[]const u8 = null,
-    selected: usize = 0,
-    scroll: [3]usize = @splat(0),
+    panes: std.EnumArray(Pane, struct { cursor: usize = 0, scroll: usize = 0 }) = .initFill(.{}),
     fn names(v: *View, comptime field: []const u8, list: *std.ArrayList([]const u8)) !void {
         list.clearRetainingCapacity();
         var seen: std.StringHashMapUnmanaged(void) = .empty;
@@ -170,8 +195,7 @@ const View = struct {
             if (!search.matches(&t, v.query.text())) continue;
             try v.visible.append(v.alloc, i);
         }
-        v.selected = 0;
-        v.scroll[2] = 0;
+        v.panes.set(.tracks, .{});
     }
     fn total(v: *const View, p: Pane) usize {
         return switch (p) {
@@ -180,17 +204,18 @@ const View = struct {
             .tracks => v.visible.items.len,
         };
     }
-    fn reveal(v: *View, l: Layout) void {
-        if (v.selected < v.scroll[2]) v.scroll[2] = v.selected;
-        const count = @max(1, l.rows(.tracks));
-        if (v.selected >= v.scroll[2] + count) v.scroll[2] = v.selected + 1 - count;
+    fn reveal(v: *View, l: Layout, p: Pane) void {
+        const pane = v.panes.getPtr(p);
+        const count = @max(1, l.rows(p));
+        pane.scroll = std.math.clamp(pane.scroll, (pane.cursor + 1) -| count, pane.cursor);
     }
     fn pick(v: *View, p: Pane, i: usize) !void {
+        v.panes.getPtr(p).cursor = i;
         switch (p) {
             .artists => {
                 v.artist = if (i == 0) null else v.artists.items[i - 1];
                 v.album = null;
-                v.scroll[1] = 0;
+                v.panes.set(.albums, .{});
                 try v.names("album", &v.albums);
                 try v.filter();
             },
@@ -198,7 +223,7 @@ const View = struct {
                 v.album = if (i == 0) null else v.albums.items[i - 1];
                 try v.filter();
             },
-            .tracks => v.selected = i,
+            .tracks => {},
         }
     }
 };
@@ -208,6 +233,7 @@ const App = struct {
     v: View,
     p: *Player,
     folder: []const u8,
+    pane: Pane = .tracks,
     searching: bool = false,
     paste: enum { idle, selection, property } = .idle,
     accept_paste: bool = false,
@@ -217,11 +243,20 @@ const App = struct {
     message: []const u8 = "",
     dirty: bool = true,
 
+    fn focusPane(a: *App, pane: Pane) void {
+        a.searching = false;
+        a.accept_paste = false;
+        a.last_click = null;
+        a.pane = pane;
+        a.v.reveal(Layout.make(a.display), pane);
+        a.dirty = true;
+    }
+
     fn play(a: *App, row: usize) void {
         if (row >= a.v.visible.items.len) return;
         const id = a.v.visible.items[row];
-        a.v.selected = row;
-        a.v.reveal(Layout.make(a.display));
+        a.v.panes.getPtr(.tracks).cursor = row;
+        a.v.reveal(Layout.make(a.display), .tracks);
         a.message = "";
         a.p.play(id, a.v.tracks[id].path) catch |err| a.failed(err);
         a.dirty = true;
@@ -245,11 +280,11 @@ const App = struct {
     fn step(a: *App, forward: bool) void {
         if (a.v.visible.items.len == 0) return;
         const id = a.p.track orelse {
-            a.play(a.v.selected);
+            a.play(a.v.panes.get(.tracks).cursor);
             return;
         };
         const row = std.mem.findScalar(usize, a.v.visible.items, id) orelse {
-            a.play(a.v.selected);
+            a.play(a.v.panes.get(.tracks).cursor);
             return;
         };
         if (forward) {
@@ -258,7 +293,7 @@ const App = struct {
         a.dirty = true;
     }
     fn toggle(a: *App) void {
-        if (a.p.track == null) a.play(a.v.selected) else a.p.toggle() catch |err| a.failed(err);
+        if (a.p.track == null) a.play(a.v.panes.get(.tracks).cursor) else a.p.toggle() catch |err| a.failed(err);
         a.dirty = true;
     }
     fn seek(a: *App, target: usize) void {
@@ -273,7 +308,7 @@ const App = struct {
         const list = if (artist) v.artists.items else v.albums.items;
         const choice = if (artist) v.artist else v.album;
         try d.label(18, top + 25, l.side - 30, theme.text, .bold, if (artist) "Artists" else "Albums");
-        const first = v.scroll[@backingInt(pane)];
+        const first = v.panes.get(pane).scroll;
         for (0..l.rows(pane)) |r| {
             const i = first + r;
             if (i > list.len) break;
@@ -283,6 +318,10 @@ const App = struct {
             if (selected) {
                 try d.rect(8, y, l.side - 16, row_h - 2, theme.filter_selection);
                 try d.rect(8, y, 3, row_h - 2, theme.filter_marker);
+            }
+            if (!a.searching and a.pane == pane and i == v.panes.get(pane).cursor) {
+                const cursor: Rect = .{ .x = 8, .y = y, .w = l.side - 16, .h = row_h - 2 };
+                try cursor.outline(d);
             }
             try d.label(20, y + 19, l.side - 36, if (selected) theme.text else theme.muted, .normal, s);
         }
@@ -354,12 +393,12 @@ const App = struct {
         try d.label(album_x, header_h + 57, l.w - album_x - 12, theme.muted, .normal, "Album");
         try d.rect(l.side, header_h + 67, l.w - l.side, 1, theme.divider);
         for (0..l.rows(.tracks)) |r| {
-            const row = v.scroll[2] + r;
+            const row = v.panes.get(.tracks).scroll + r;
             if (row >= v.visible.items.len) break;
             const idx = v.visible.items[row];
             const t = v.tracks[idx];
             const y = l.start(.tracks) + r * row_h;
-            if (row == v.selected) try d.rect(l.side, y, l.w - l.side, row_h, theme.track_selection);
+            if (row == v.panes.get(.tracks).cursor) try d.rect(l.side, y, l.w - l.side, row_h, theme.track_selection);
             if (a.p.track == idx) try d.rect(l.side + 5, y + 8, 3, 15, theme.accent);
             try d.label(tx, y + 20, artist_x - tx - 12, theme.text, .normal, t.title);
             try d.label(artist_x, y + 20, album_x - artist_x - 12, theme.muted, .normal, t.artist);
@@ -367,6 +406,7 @@ const App = struct {
             try d.rect(l.side, y + row_h - 1, l.w - l.side, 1, theme.divider);
         }
         if (v.visible.items.len == 0) try d.label(tx, l.start(.tracks) + 35, content, theme.muted, .normal, if (v.tracks.len == 0) "No MP3, WAV, or FLAC files in this folder." else "No tracks match the current filters.");
+        if (!a.searching) try l.paneBounds(a.pane).outline(d);
         const y = l.bottom;
         try d.rect(0, y, l.w, 84, theme.chrome);
         try d.glyph(.left, previous_button.x + 4, y + previous_button.y, 12, previous_button.h, theme.text, theme.chrome);
@@ -378,7 +418,7 @@ const App = struct {
         } else try d.glyph(.right, play_button.x + 18, y + play_button.y + 13, 13, 18, theme.chrome, theme.accent);
         try d.glyph(.right, next_button.x, y + next_button.y, 12, next_button.h, theme.text, theme.chrome);
         try d.glyph(.capsule, next_button.x + 13, y + next_button.y, 3, next_button.h, theme.text, theme.chrome);
-        const track = if (a.p.track) |id| &v.tracks[id] else if (v.visible.items.len != 0) &v.tracks[v.visible.items[v.selected]] else null;
+        const track = if (a.p.track) |id| &v.tracks[id] else if (v.visible.items.len != 0) &v.tracks[v.visible.items[v.panes.get(.tracks).cursor]] else null;
         const progress = l.progressBar();
         const rail = progress.rail;
         const name = if (a.message.len > 0) a.message else if (track) |t| t.title else "No track selected";
@@ -441,16 +481,25 @@ const App = struct {
         }
         if (y < header_h) return;
         const pane: Pane = if (x >= l.side) .tracks else if (y < l.split) .artists else .albums;
-        const scroll = &a.v.scroll[@backingInt(pane)];
+        const list = a.v.panes.getPtr(pane);
         const total = a.v.total(pane);
+        const rows = l.rows(pane);
         if (button == 4 or button == 5) {
-            scroll.* = if (button == 4) scroll.* -| 3 else @min(total -| l.rows(pane), scroll.* + 3);
+            list.scroll = if (button == 4) list.scroll -| 3 else @min(total -| rows, list.scroll + 3);
+            if (pane != .tracks and pane == a.pane and !a.searching) {
+                list.cursor = std.math.clamp(list.cursor, list.scroll, list.scroll + rows - 1);
+            }
             return;
         }
-        if (button != 1 or y < l.start(pane)) return;
-        const r = (y - l.start(pane)) / row_h;
-        const i = scroll.* + r;
-        if (i >= total or r >= l.rows(pane)) return;
+        if (button != 1) return;
+        const r = (y -| l.start(pane)) / row_h;
+        const i = list.scroll + r;
+        if (y < l.start(pane) or r >= rows or i >= total) {
+            a.focusPane(pane);
+            return;
+        }
+        if (a.pane != pane) a.last_click = null;
+        a.pane = pane;
         try a.v.pick(pane, i);
         if (pane == .tracks and a.last_click == i and time -% a.last_time < 450) {
             a.play(i);
@@ -488,15 +537,15 @@ const App = struct {
                 0xff1b => {
                     input.* = .{};
                     try a.queryChanged();
-                    a.searching = false;
+                    a.focusPane(a.pane);
                 },
                 0xff0d, 0xff8d => {
                     if (a.v.visible.items.len != 0) {
-                        a.searching = false;
-                        a.play(a.v.selected);
+                        a.focusPane(.tracks);
+                        a.play(a.v.panes.get(.tracks).cursor);
                     }
                 },
-                0xff09, 0xff54 => a.searching = false,
+                0xff09, 0xfe20, 0xff54 => a.focusPane(.tracks),
                 0xff51, 0xff53 => input.move(sym == 0xff53),
                 0xff50 => input.cursor = 0,
                 0xff57 => input.cursor = input.len,
@@ -511,16 +560,26 @@ const App = struct {
             if (!a.searching) a.accept_paste = false;
             return true;
         }
-        const count = a.v.visible.items.len;
         switch (sym) {
             'q', 'Q', 0xff1b => return false,
             ' ' => a.toggle(),
-            0xff0d => a.play(a.v.selected),
+            0xff09, 0xfe20 => a.focusPane(a.pane.next(sym == 0xfe20 or state & 1 != 0)),
+            0xff0d, 0xff8d => {
+                const row = a.v.panes.get(a.pane).cursor;
+                if (a.pane == .tracks) {
+                    a.play(row);
+                } else {
+                    try a.v.pick(a.pane, row);
+                    a.focusPane(a.pane.next(false));
+                }
+            },
             0xff52, 0xff54, 0xff55, 0xff56 => {
                 const l = Layout.make(a.display);
-                const n: usize = if (sym == 0xff55 or sym == 0xff56) l.rows(.tracks) else 1;
-                a.v.selected = if (sym == 0xff52 or sym == 0xff55) a.v.selected -| n else @min(count -| 1, a.v.selected + n);
-                a.v.reveal(l);
+                const n = if (sym == 0xff55 or sym == 0xff56) l.rows(a.pane) else 1;
+                const cursor = &a.v.panes.getPtr(a.pane).cursor;
+                cursor.* = if (sym == 0xff52 or sym == 0xff55) cursor.* -| n else @min(a.v.total(a.pane) -| 1, cursor.* + n);
+                a.v.reveal(l, a.pane);
+                a.last_click = null;
             },
             0xff51, 0xff53 => if (a.p.song) |s| {
                 const delta = @as(usize, s.rate()) *| 5;
@@ -570,9 +629,10 @@ const App = struct {
                 try a.display.resize(X.u16at(&e, 20), X.u16at(&e, 22));
                 const l = Layout.make(a.display);
                 inline for (.{ Pane.artists, Pane.albums, Pane.tracks }) |p| {
-                    const i = @backingInt(p);
-                    a.v.scroll[i] = @min(a.v.scroll[i], a.v.total(p) -| l.rows(p));
+                    const scroll = &a.v.panes.getPtr(p).scroll;
+                    scroll.* = @min(scroll.*, a.v.total(p) -| l.rows(p));
                 }
+                if (!a.searching) a.v.reveal(l, a.pane);
                 a.dirty = true;
             },
             34 => if (e[4] == 1) try a.display.refreshKeys(e[5], e[6]), // MappingKeyboard
@@ -648,7 +708,69 @@ test "artist selection narrows albums and resets the track selection" {
     try view.pick(.tracks, 2);
     try view.pick(.albums, 2);
     try std.testing.expectEqualSlices(usize, &.{ 1, 2 }, view.visible.items);
-    try std.testing.expectEqual(@as(usize, 0), view.selected);
+    try std.testing.expectEqual(@as(usize, 0), view.panes.get(.tracks).cursor);
+}
+
+test "keyboard browses artists and albums before applying filters" {
+    const t = std.testing;
+    const tracks = [_]Track{
+        .{ .path = "a", .artist = "A", .album = "One", .title = "First" },
+        .{ .path = "b", .artist = "B", .album = "One", .title = "Second" },
+        .{ .path = "c", .artist = "B", .album = "Two", .title = "Third" },
+        .{ .path = "d", .artist = "C", .album = "Two", .title = "Fourth" },
+        .{ .path = "e", .artist = "D", .album = "Two", .title = "Fifth" },
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var display: Display = .{ .fd = -1, .base = 1, .window = 2, .gc = 3, .pixmap = 4, .depth = 24, .font_normal = 5, .font_bold = 6, .height = 420 };
+    var player: Player = .{ .alloc = arena.allocator(), .io = t.io, .dir = .cwd(), .settings = .{ .path = "" }, .track = 0 };
+    var app: App = .{ .display = &display, .p = &player, .folder = "Music", .v = .{ .alloc = arena.allocator(), .tracks = &tracks } };
+    try app.v.names("artist", &app.v.artists);
+    try app.v.names("album", &app.v.albums);
+    try app.v.filter();
+
+    try t.expectEqual(Pane.tracks, app.pane);
+    try t.expect(try app.key(0xff09, 0, 0)); // Tab
+    try t.expectEqual(Pane.artists, app.pane);
+    try t.expect(try app.key(0xff56, 0, 0)); // Page Down
+    try t.expectEqual(3, app.v.panes.get(.artists).cursor);
+    try t.expectEqual(1, app.v.panes.get(.artists).scroll);
+    try t.expect(try app.key(0xff52, 0, 0)); // Up to B
+    try t.expectEqual(tracks.len, app.v.visible.items.len);
+    try t.expect(try app.key(0xff0d, 0, 0)); // Apply B
+    try t.expectEqual(Pane.albums, app.pane);
+    try t.expectEqualSlices(usize, &.{ 1, 2 }, app.v.visible.items);
+    try t.expect(try app.key(0xff54, 0, 0));
+    try t.expect(try app.key(0xff54, 0, 0));
+    try t.expect(try app.key(0xff8d, 0, 0)); // Keypad Enter applies Two
+    try t.expectEqual(Pane.tracks, app.pane);
+    try t.expectEqualSlices(usize, &.{2}, app.v.visible.items);
+
+    try t.expect(try app.key(0xfe20, 1, 0)); // ISO_Left_Tab
+    try t.expectEqual(Pane.albums, app.pane);
+    try t.expect(try app.key(0xff09, 1, 0)); // Shift+Tab on a single-level keymap
+    try t.expectEqual(Pane.artists, app.pane);
+    try t.expect(try app.key(0xff55, 0, 0)); // Page Up to All artists
+    try t.expect(try app.key(0xff0d, 0, 0));
+    try t.expectEqual(0, app.v.panes.get(.albums).cursor);
+    try t.expectEqual(tracks.len, app.v.visible.items.len);
+
+    const l = Layout.make(&display);
+    try app.click(1, 20, l.start(.artists) + row_h, 0);
+    try t.expectEqual(Pane.artists, app.pane);
+    try t.expectEqual(1, app.v.panes.get(.artists).cursor);
+    try t.expectEqualSlices(usize, &.{0}, app.v.visible.items);
+    // Wheel past A while the artist pane has focus. Enter must apply a visible row.
+    try app.click(5, 20, l.start(.artists), 0);
+    try t.expectEqual(2, app.v.panes.get(.artists).scroll);
+    try t.expectEqualSlices(usize, &.{0}, app.v.visible.items);
+    try t.expect(try app.key(0xff0d, 0, 0));
+    try t.expectEqualSlices(usize, &.{ 1, 2 }, app.v.visible.items);
+    try t.expect(try app.key('/', 0, 0));
+    try t.expect(try app.key(0xff09, 0, 0));
+    try t.expect(!app.searching);
+    try t.expectEqual(Pane.tracks, app.pane);
+    try t.expectEqual(@as(?usize, 0), player.track);
 }
 
 fn expectRedrawTitle(peer: sock.Fd, expected: ?[]const u8, title_atom: u32, utf8_atom: u32) !void {
@@ -689,7 +811,7 @@ test "window title follows playback independently of browser selection" {
     try app.draw();
     try expectRedrawTitle(fds[1], tracks[0].title, display.name_atom, display.utf8_atom);
     try std.testing.expect(try app.key(0xff54, 0, 0)); // Browse the next row.
-    try std.testing.expectEqual(1, app.v.selected);
+    try std.testing.expectEqual(1, app.v.panes.get(.tracks).cursor);
     player.paused = true;
     try app.draw();
     try expectRedrawTitle(fds[1], null, display.name_atom, display.utf8_atom);

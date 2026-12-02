@@ -39,8 +39,10 @@ Search narrows the current artist and album selection as you type. Words can mat
 | Search | Ctrl+F or / |
 | Paste into search | Ctrl+V |
 | Leave search | Down or Tab to browse results, Escape to clear |
-| Select a track | Up, Down, Page Up, Page Down |
-| Play | Enter or double-click a track |
+| Move focus between artists, albums, and tracks | Tab or Shift+Tab |
+| Browse rows in the focused pane | Up, Down, Page Up, Page Down |
+| Apply the highlighted artist or album and move to the next pane | Enter |
+| Play the highlighted track | Enter in the tracks pane, or double-click a track |
 | Pause or resume | Space |
 | Previous or next track | Transport arrows |
 | Seek | Click the progress bar or press Left or Right to skip five seconds |
