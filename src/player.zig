@@ -180,58 +180,67 @@ pub const Player = struct {
             p.paused = !p.paused;
         }
     }
+    fn readSamples(p: *Player, song: *Song, out: []i32) ![]const i32 {
+        switch (song.*) {
+            inline .wav, .flac => |*track| {
+                try track.read(p.position, out);
+                return out;
+            },
+            .mp3 => |track| {
+                const channels = track.format.channels;
+                const samples_per_frame = track.format.samples();
+                const position = p.position + track.lead;
+                const frame_index = position / samples_per_frame;
+                if (p.decoded_frame != frame_index) {
+                    try track.decode(frame_index, &p.decoder, &p.buffer);
+                    p.decoded_frame = frame_index;
+                }
+                const offset = (position % samples_per_frame) * channels;
+                const frame_samples = p.buffer[offset .. samples_per_frame * channels];
+                const samples = out[0..@min(out.len, frame_samples.len)];
+                for (frame_samples[0..samples.len], samples) |sample, *dest| dest.* = sample;
+                return samples;
+            },
+        }
+    }
+
     pub fn pump(p: *Player) !void {
         const song = if (p.song) |*track| track else return;
         const s = if (p.stream) |*stream| stream else return;
         if (p.paused or s.drain_tag != null) return;
-        const ch = song.channels();
+        const channels = song.channels();
         const format = song.outputFormat();
-        const frame_bytes = ch * format.bytesPerSample();
+        const frame_bytes = channels * format.bytesPerSample();
         var pcm: [2304]i32 = undefined;
+        var bytes: [pcm.len * 4]u8 = undefined;
         while (s.credit >= frame_bytes and p.position < song.length()) {
-            const n = @min(s.credit / frame_bytes, song.length() - p.position, p.buffer.len / ch);
-            const count = switch (song.*) {
-                inline .wav, .flac => |*track| blk: {
-                    const samples = pcm[0 .. n * ch];
-                    try track.read(p.position, samples);
-                    break :blk samples.len;
-                },
-                .mp3 => |track| blk: {
-                    const per = track.format.samples();
-                    const pos = p.position + track.lead;
-                    const i = pos / per;
-                    if (p.decoded_frame != i) {
-                        try track.decode(i, &p.decoder, &p.buffer);
-                        p.decoded_frame = i;
-                    }
-                    const offset = pos % per;
-                    const samples = p.buffer[offset * ch ..][0 .. @min(n, per - offset) * ch];
-                    for (samples, pcm[0..samples.len]) |sample, *dest| dest.* = sample;
-                    break :blk samples.len;
-                },
-            };
-            var bytes: [pcm.len * 4]u8 = undefined;
-            switch (format) {
-                .s16le => for (pcm[0..count], 0..) |sample, i| {
-                    const scaled = @divTrunc(sample * @as(i32, @intCast(p.volume)), 100);
-                    std.mem.writeInt(i16, bytes[i * 2 ..][0..2], @intCast(scaled), .little);
-                },
-                .float32le => {
-                    // Protocol v8 supports float PCM. Every signed 24-bit sample
-                    // divided by 2^23 is exactly representable at unity gain.
-                    const gain = @as(f64, @floatFromInt(p.volume)) / (100.0 * 8388608.0);
-                    for (pcm[0..count], 0..) |sample, i| {
-                        const scaled: f32 = @floatCast(@as(f64, @floatFromInt(sample)) * gain);
-                        std.mem.writeInt(u32, bytes[i * 4 ..][0..4], @bitCast(scaled), .little);
-                    }
-                },
-            }
-            try s.write(bytes[0 .. count * format.bytesPerSample()]);
-            p.position += count / ch;
+            const frames = @min(s.credit / frame_bytes, song.length() - p.position, pcm.len / channels);
+            const samples = try p.readSamples(song, pcm[0 .. frames * channels]);
+            try s.write(encodePcm(format, p.volume, samples, &bytes));
+            p.position += samples.len / channels;
         }
         if (p.position == song.length()) try s.drain();
     }
 };
+
+fn encodePcm(format: pulse.SampleFormat, volume: usize, samples: []const i32, out: []u8) []const u8 {
+    const bytes = out[0 .. samples.len * format.bytesPerSample()];
+    switch (format) {
+        .s16le => for (samples, 0..) |sample, i| {
+            const scaled = @divTrunc(sample * @as(i32, @intCast(volume)), 100);
+            std.mem.writeInt(i16, bytes[i * 2 ..][0..2], @intCast(scaled), .little);
+        },
+        .float32le => {
+            // Every signed 24-bit sample divided by 2^23 is exactly representable at unity gain.
+            const gain = @as(f64, @floatFromInt(volume)) / (100.0 * 8388608.0);
+            for (samples, 0..) |sample, i| {
+                const scaled: f32 = @floatCast(@as(f64, @floatFromInt(sample)) * gain);
+                std.mem.writeInt(u32, bytes[i * 4 ..][0..4], @bitCast(scaled), .little);
+            }
+        },
+    }
+    return bytes;
+}
 
 test "tagged folder to trimmed mono and stereo PCM" {
     const io = std.testing.io;
