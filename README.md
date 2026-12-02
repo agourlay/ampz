@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/%E2%9C%A8-AI%20generated-7057a3" alt="AI generated">
 </p>
 
-ampz is a Linux MP3 and WAV player written from scratch in Zig with zero third-party dependencies. It scans a music folder and its subfolders, lets you browse by artist and album, and plays the filtered tracks in order.
+ampz is a Linux MP3, WAV, and FLAC player written from scratch in Zig with zero third-party dependencies. It scans a music folder and its subfolders, lets you browse by artist and album, and plays the filtered tracks in order.
 
 ## Download and play
 
@@ -30,7 +30,7 @@ chmod +x ampz
 
 ## Library and controls
 
-ampz reads ID3v1 and ID3v2 tags from MP3 files. For WAV files and untagged MP3s, it takes the artist, album, and title from the folder and file names, such as `Artist/Album/Title.wav`. Each credited ID3v2.4 artist is searchable. Track names support Japanese text and color emoji.
+ampz reads ID3v1 and ID3v2 tags from MP3 files and Vorbis comments from native FLAC files. For WAV files and untagged tracks, it takes the artist, album, and title from the folder and file names, such as `Artist/Album/Title.wav`. Each artist credited separately in ID3v2.4 or FLAC tags is searchable. Track names support Japanese text and color emoji.
 
 Search narrows the current artist and album selection as you type. Words can match different fields in any order. For example, `quartet live` can match “City Quartet” in the artist field and “Live Sessions” in the album field. Search also covers titles and relative paths. ASCII letters match regardless of case.
 
@@ -45,6 +45,8 @@ Search narrows the current artist and album selection as you type. Words can mat
 | Previous or next track | Transport arrows |
 | Seek | Click the progress bar or press Left or Right to skip five seconds |
 | Quit | Q or Escape outside search |
+
+Native FLAC playback supports 16-bit mono and stereo recordings, including fixed and variable block sizes. Files with an explicit speaker mask must assign a speaker to each channel. The decoder checks frame checksums and keeps the compressed audio and one decoded block in memory. The first seek into a new part of a track indexes the intervening frames.
 
 WAV playback supports 16-bit little-endian PCM in mono or stereo, including extensible PCM headers.
 
@@ -76,11 +78,13 @@ zig build test
 
 | Target | What it checks |
 | --- | --- |
+| `flac` | Opens fixed- and variable-block FLAC seeds, reads at the beginning, middle, and end, and checks that seeking back reproduces the first sample. Regression tests compare the mono and stereo reference clips sample for sample with their source PCM. |
 | `wav` | Opens ordinary and extensible 16-bit PCM files, including mono, stereo, explicit speaker assignments, and odd-sized metadata chunks. Compares full and out-of-order reads with known samples and checks errors at frame boundaries. |
 | `mp3-decoder` | Starts from six MP3 fixtures, checks that the frame scanner advances within the input, and decodes up to 16 consecutive frames with the same decoder to exercise the bit reservoir. |
 | `mp3-file` | Scans tags, loads tracks, and checks frame offsets and trimmed duration. For tagged variants of the mono and stereo reference clips, compares decoding after a seek with sequential decoding and saved FFmpeg PCM. |
 
 ```sh
+bash scripts/fuzz.sh flac 10000
 bash scripts/fuzz.sh wav 10000
 bash scripts/fuzz.sh mp3-decoder 10000
 bash scripts/fuzz.sh mp3-file 10000
@@ -106,7 +110,7 @@ zig build test -Dtest-filter='fuzz WAV reader' -Dfuzz-replay=.zig-cache/f/crash
 
 Thanks to [Quod Libet](https://quodlibet.readthedocs.io/) for the browser design, [Zig](https://ziglang.org/) for the toolchain, and [X.Org](https://www.x.org/), [PulseAudio](https://www.freedesktop.org/wiki/Software/PulseAudio/), and [PipeWire](https://pipewire.org/) for the desktop and audio services.
 
-We used [LAME](https://lame.sourceforge.io/) to generate test tones and [FFmpeg](https://ffmpeg.org/) to check the decoded samples. [minimp3](https://github.com/lieff/minimp3) helped with intensity stereo, and [Mutagen](https://mutagen.readthedocs.io/) with tag verification. Decoder references include the [MPEG audio specification](https://csclub.uwaterloo.ca/~pbarfuss/ISO11172-3.pdf), LAME’s [Huffman codes](https://github.com/lameproject/lame/blob/master/libmp3lame/tables.c) and [scalefactor bands](https://github.com/lameproject/lame/blob/master/libmp3lame/quantize_pvt.c), and FFmpeg’s [synthesis coefficients](https://github.com/FFmpeg/FFmpeg/blob/master/libavcodec/mpegaudiodsp_data.c).
+We used [LAME](https://lame.sourceforge.io/) to generate test tones and [FFmpeg](https://ffmpeg.org/) to check the decoded samples. [minimp3](https://github.com/lieff/minimp3) helped with intensity stereo, and [Mutagen](https://mutagen.readthedocs.io/) with tag verification. Decoder references include the [FLAC specification](https://www.rfc-editor.org/rfc/rfc9639.html), the [MPEG audio specification](https://csclub.uwaterloo.ca/~pbarfuss/ISO11172-3.pdf), LAME’s [Huffman codes](https://github.com/lameproject/lame/blob/master/libmp3lame/tables.c) and [scalefactor bands](https://github.com/lameproject/lame/blob/master/libmp3lame/quantize_pvt.c), and FFmpeg’s [synthesis coefficients](https://github.com/FFmpeg/FFmpeg/blob/master/libavcodec/mpegaudiodsp_data.c).
 
 [Noto Sans CJK JP](https://github.com/notofonts/noto-cjk) and [Noto Color Emoji](https://github.com/googlefonts/noto-emoji) supply the glyphs. The Unicode Consortium supplies the emoji sequences.
 

@@ -1,5 +1,6 @@
 const std = @import("std");
 const mp3 = @import("mp3.zig");
+const flac = @import("flac.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Track = struct {
@@ -43,19 +44,53 @@ pub fn scan(alloc: Allocator, io: std.Io, dir: std.Io.Dir) ![]Track {
         if (entry.kind != .file) continue;
         const ext = std.fs.path.extension(entry.basename);
         const is_mp3 = std.ascii.eqlIgnoreCase(ext, ".mp3");
-        if (!is_mp3 and !std.ascii.eqlIgnoreCase(ext, ".wav")) continue;
+        const is_flac = std.ascii.eqlIgnoreCase(ext, ".flac");
+        if (!is_mp3 and !is_flac and !std.ascii.eqlIgnoreCase(ext, ".wav")) continue;
         const file = entry.dir.openFile(io, entry.basename, .{}) catch continue;
         defer file.close(io);
         const path = try alloc.dupe(u8, entry.path);
         const parent = std.fs.path.dirname(path) orelse "";
         const grandparent = std.fs.path.dirname(parent) orelse "";
         var track: Track = .{ .path = path, .title = std.fs.path.stem(path), .album = if (parent.len > 0) std.fs.path.basename(parent) else "Unknown album", .artist = if (grandparent.len > 0) std.fs.path.basename(grandparent) else "Unknown artist" };
+        if (is_flac) try readFlacTags(alloc, io, file, &track);
         if (is_mp3) try readTags(alloc, io, file, &track);
         try tracks.append(alloc, track);
     }
     std.mem.sort(Track, tracks.items, {}, Track.less);
     return tracks.toOwnedSlice(alloc);
 }
+fn readFlacTags(alloc: Allocator, io: std.Io, file: std.Io.File, track: *Track) !void {
+    const stat = file.stat(io) catch return;
+    const meta = flac.Metadata.read(io, file, stat.size) catch return;
+    var buffer: [8192]u8 = undefined;
+    var comments = flac.Comments.init(meta, io, file, &buffer) catch return;
+    var names: std.ArrayList([]const u8) = .empty;
+    defer names.deinit(alloc);
+    while (comments.next() catch null) |key| {
+        if (key == .speaker_mask) continue;
+        const raw = comments.readValue(alloc) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => break,
+        };
+        const value = std.mem.trim(u8, raw, " \t\r\n");
+        if (value.len == 0 or !std.unicode.utf8ValidateSlice(value)) {
+            alloc.free(raw);
+            continue;
+        }
+        switch (key) {
+            .title => track.title = value,
+            .album => track.album = value,
+            .artist => try names.append(alloc, value),
+            .track, .disc => {
+                if (key == .track) track.number = number(value) else track.disc = number(value);
+                alloc.free(raw);
+            },
+            .speaker_mask => unreachable,
+        }
+    }
+    try setArtists(alloc, track, &names);
+}
+
 fn textValue(alloc: Allocator, encoding: u8, raw: []const u8) ![]const u8 {
     return decodeText(alloc, encoding, raw, false);
 }
@@ -106,6 +141,10 @@ fn readArtists(alloc: Allocator, track: *Track, encoding: u8, raw: []const u8) !
         if (name.len != 0) try names.append(alloc, name);
         start = end + step;
     }
+    try setArtists(alloc, track, &names);
+}
+
+fn setArtists(alloc: Allocator, track: *Track, names: *std.ArrayList([]const u8)) !void {
     if (names.items.len == 0) return;
     track.artist = if (names.items.len == 1) names.items[0] else try std.mem.join(alloc, ", ", names.items);
     track.artists = if (names.items.len == 1) &.{} else try names.toOwnedSlice(alloc);

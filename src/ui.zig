@@ -175,6 +175,9 @@ const App = struct {
             error.ConnectionFailed, error.SocketUnavailable => "Cannot reach the sound server",
             error.SoundRequestRejected => "Sound server refused playback",
             error.NoLayerIIIFrames => "No supported MP3 frames in this file",
+            error.UnsupportedFlacChannelMask => "Unsupported FLAC speaker assignment",
+            error.InvalidFlac => "Invalid or incomplete FLAC file",
+            error.UnsupportedFlacFormat => "Unsupported FLAC format (requires 16-bit mono or stereo)",
             error.InvalidWav => "Invalid or incomplete WAV file",
             error.UnsupportedWavFormat => "WAV playback requires 16-bit mono or stereo PCM",
             error.FileNotFound => "Track file is missing",
@@ -306,7 +309,7 @@ const App = struct {
             try d.label(album_x, y + 20, l.w - album_x - 12, theme.muted, .normal, t.album);
             try d.rect(l.side, y + row_h - 1, l.w - l.side, 1, theme.divider);
         }
-        if (v.visible.items.len == 0) try d.label(tx, l.start(.tracks) + 35, content, theme.muted, .normal, if (v.tracks.len == 0) "No MP3 or WAV files in this folder." else "No tracks match the current filters.");
+        if (v.visible.items.len == 0) try d.label(tx, l.start(.tracks) + 35, content, theme.muted, .normal, if (v.tracks.len == 0) "No MP3, WAV, or FLAC files in this folder." else "No tracks match the current filters.");
         const y = l.bottom;
         try d.rect(0, y, l.w, 84, theme.chrome);
         try d.glyph(.left, previous_button.x + 4, y + previous_button.y, 12, previous_button.h, theme.text, theme.chrome);

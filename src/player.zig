@@ -1,6 +1,7 @@
 const std = @import("std");
 const mp3 = @import("mp3.zig");
 const Wav = @import("wav.zig").Wav;
+const Flac = @import("flac.zig").Flac;
 const pulse = @import("pulse.zig");
 
 const Trimming = struct { lead: usize = 0, tail: usize = 0 };
@@ -86,15 +87,19 @@ const Mp3Song = struct {
 pub const Song = union(enum) {
     mp3: Mp3Song,
     wav: Wav,
+    flac: Flac,
 
     pub fn load(alloc: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8) !Song {
-        if (std.ascii.eqlIgnoreCase(std.fs.path.extension(path), ".wav")) return .{ .wav = try Wav.open(io, dir, path) };
+        const ext = std.fs.path.extension(path);
+        if (std.ascii.eqlIgnoreCase(ext, ".flac")) return .{ .flac = try Flac.open(alloc, io, dir, path) };
+        if (std.ascii.eqlIgnoreCase(ext, ".wav")) return .{ .wav = try Wav.open(io, dir, path) };
         return .{ .mp3 = try Mp3Song.load(alloc, io, dir, path) };
     }
     pub fn deinit(s: *Song, alloc: std.mem.Allocator) void {
         switch (s.*) {
             .mp3 => |*track| track.deinit(alloc),
             .wav => |track| track.close(),
+            .flac => |*track| track.deinit(),
         }
     }
     pub fn rate(s: *const Song) u32 {
@@ -155,7 +160,11 @@ pub const Player = struct {
             const track = &song.mp3;
             try track.prime((p.position + track.lead) / track.format.samples(), &p.decoder, &p.buffer);
         }
-        const speaker_mask = if (song == .wav) song.wav.format.speaker_mask else 0;
+        const speaker_mask = switch (song) {
+            .wav => |track| track.format.speaker_mask,
+            .flac => |track| track.speaker_mask,
+            .mp3 => 0,
+        };
         p.stream = try pulse.Stream.open(&p.settings, song.rate(), song.channels(), speaker_mask);
         if (p.paused) try p.stream.?.pause(true);
     }
@@ -166,14 +175,14 @@ pub const Player = struct {
         }
     }
     pub fn pump(p: *Player) !void {
-        const song = p.song orelse return;
+        const song = if (p.song) |*track| track else return;
         const s = if (p.stream) |*stream| stream else return;
         if (p.paused or s.drain_tag != null) return;
         const ch = song.channels();
         while (s.credit >= ch * 2 and p.position < song.length()) {
             const n = @min(s.credit / (2 * ch), song.length() - p.position, p.buffer.len / ch);
-            const raw = switch (song) {
-                .wav => |track| blk: {
+            const raw = switch (song.*) {
+                inline .wav, .flac => |*track| blk: {
                     const samples = p.buffer[0 .. n * ch];
                     try track.read(p.position, samples);
                     break :blk samples;
@@ -463,4 +472,124 @@ test "WAV library track streams stereo PCM from a frame offset with volume and b
         p.stream.?.credit += 4;
     }
     try std.testing.expect(p.stream.?.drain_tag != null);
+}
+
+test "FLAC library, duration and sample-exact reads across frames and seeks" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    try tmp.dir.createDirPath(t.io, "Solo/Album");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Solo/Album/Mono.FLAC", .data = @embedFile("fixtures/mono.flac") });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "stereo.flac", .data = @embedFile("fixtures/stereo.flac") });
+    const tracks = try @import("library.zig").scan(arena.allocator(), t.io, tmp.dir);
+    try t.expectEqual(2, tracks.len);
+    try t.expectEqualStrings("ampz", tracks[0].artist);
+    try t.expectEqualStrings("Test signals", tracks[0].album);
+    try t.expectEqualStrings("Two tones", tracks[0].title);
+    try t.expectEqual(2, tracks[0].number);
+    try t.expectEqual(1, tracks[0].disc);
+    try t.expectEqualStrings("Solo", tracks[1].artist);
+    try t.expectEqualStrings("Album", tracks[1].album);
+    try t.expectEqualStrings("Mono", tracks[1].title);
+    for (tracks, [_][]const u8{ @embedFile("fixtures/stereo.s16le"), @embedFile("fixtures/mono.s16le") }, [_]usize{ 2, 1 }, [_]u32{ 44100, 16000 }) |track, pcm, ch, rate| {
+        var song = try Song.load(t.allocator, t.io, tmp.dir, track.path);
+        defer song.deinit(t.allocator);
+        const length = pcm.len / (ch * 2);
+        try t.expectEqual(ch, song.channels());
+        try t.expectEqual(rate, song.rate());
+        try t.expectEqual(length, song.length());
+        var buf: [634]i16 = undefined;
+        var pos: usize = 0;
+        while (pos < length) {
+            const count = @min(317, length - pos);
+            const out = buf[0 .. count * ch];
+            try song.flac.read(pos, out);
+            for (out, pos * ch..) |s, i| try t.expectEqual(std.mem.readInt(i16, pcm[i * 2 ..][0..2], .little), s);
+            pos += count;
+        }
+        for ([_]usize{ length - 1, 0, length / 2, 255, 256, 1023 }) |start| {
+            try song.flac.read(start, buf[0..ch]);
+            for (buf[0..ch], start * ch..) |s, i| try t.expectEqual(std.mem.readInt(i16, pcm[i * 2 ..][0..2], .little), s);
+        }
+        try t.expectError(error.InvalidFrameRange, song.flac.read(length, buf[0..ch]));
+        try song.flac.read(length, buf[0..0]);
+    }
+}
+
+test "variable FLAC with unknown duration, speaker assignments and repeated artists" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "variable.flac", .data = @embedFile("fixtures/variable.flac") });
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const tracks = try @import("library.zig").scan(arena.allocator(), t.io, tmp.dir);
+    try t.expectEqualStrings("Lead, Guest", tracks[0].artist);
+    try t.expect(tracks[0].hasArtist("Guest"));
+    try t.expectEqual(2, tracks[0].disc);
+    var player: Player = .{ .alloc = t.allocator, .io = t.io, .dir = tmp.dir, .settings = .{ .path = "" } };
+    defer player.stop();
+    player.song = try Song.load(t.allocator, t.io, tmp.dir, tracks[0].path);
+    const song = &player.song.?;
+    try t.expectEqual(49, song.length());
+    try t.expectEqual(0x30, song.flac.speaker_mask);
+    var out: [98]i16 = undefined;
+    try song.flac.read(0, &out);
+    // Left/side ramp with escaped zero-width residuals, then side/right
+    // with wasted bits and a 5-bit Rice escape, then independent constants.
+    for (0..16) |i| {
+        const left: i16 = -32760 + @as(i16, @intCast(4 * i));
+        try t.expectEqualSlices(i16, &.{ left, left - 8 }, out[2 * i ..][0..2]);
+    }
+    for (0..32) |i| {
+        const amplitude: i16 = 32766 - @as(i16, @intCast(2 * i));
+        const left = if (i % 2 == 0) amplitude else -amplitude;
+        try t.expectEqualSlices(i16, &.{ left, -left }, out[32 + 2 * i ..][0..2]);
+    }
+    try t.expectEqualSlices(i16, &.{ -32768, 32767 }, out[96..]);
+
+    const socket = @import("socket.zig");
+    const fds = try @import("test_socket.zig").pair();
+    defer socket.close(fds[1]);
+    player.stream = .{ .fd = fds[0], .channel = 1, .credit = out.len * 2 };
+    try player.pump();
+    try t.expectEqual(song.length(), player.position);
+    try t.expect(player.stream.?.drain_tag != null);
+    var packet: [20 + out.len * 2]u8 = undefined;
+    try socket.read(fds[1], &packet);
+    try t.expectEqual(out.len * 2, std.mem.readInt(u32, packet[0..4], .big));
+    for (out, 0..) |sample, i| try t.expectEqual(sample, std.mem.readInt(i16, packet[20 + i * 2 ..][0..2], .little));
+}
+
+test "long FLAC title and padded speaker mask survive library scanning and playback" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const original = @embedFile("fixtures/variable.flac");
+    const start = 46 + @as(usize, std.mem.readInt(u24, original[43..46], .big));
+    const title = @as([9000]u8, @splat('A')) ++ "夜";
+    const mask = "WAVEFORMATEXTENSIBLE_CHANNEL_MASK=0x" ++ @as([8200]u8, @splat('0')) ++ "30";
+    var metadata: std.Io.Writer.Allocating = .init(alloc);
+    const w = &metadata.writer;
+    try w.writeInt(u32, 0, .little); // Empty vendor
+    try w.writeInt(u32, 3, .little);
+    for ([_][]const u8{ "COVERART=" ++ @as([9000]u8, @splat('A')), "TITLE=" ++ title, mask }) |field| {
+        try w.writeInt(u32, @intCast(field.len), .little);
+        try w.writeAll(field);
+    }
+    var size: [3]u8 = undefined;
+    std.mem.writeInt(u24, &size, @intCast(w.buffered().len), .big);
+    const file = try std.mem.concat(alloc, u8, &.{ original[0..43], &size, w.buffered(), original[start..] });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "long.flac", .data = file });
+    const tracks = try @import("library.zig").scan(alloc, t.io, tmp.dir);
+    try t.expectEqual(title.len, tracks[0].title.len);
+    try t.expectEqualStrings(title, tracks[0].title);
+    var song = try Song.load(t.allocator, t.io, tmp.dir, "long.flac");
+    defer song.deinit(t.allocator);
+    try t.expectEqual(0x30, song.flac.speaker_mask);
 }

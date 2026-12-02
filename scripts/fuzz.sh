@@ -2,10 +2,11 @@
 # Run one target per process so Zig reports its own iteration and coverage counts.
 set -euo pipefail
 case "${1:-}" in
+  flac) target='fuzz FLAC reader' ;;
   wav) target='fuzz WAV reader' ;;
   mp3-decoder) target='fuzz MP3 decoder' ;;
   mp3-file) target='fuzz MP3 file' ;;
-  *) echo "Usage: $0 {wav|mp3-decoder|mp3-file} [iterations]" >&2; exit 2 ;;
+  *) echo "Usage: $0 {wav|mp3-decoder|mp3-file|flac} [iterations]" >&2; exit 2 ;;
 esac
 iterations=${2:-10000}
 [[ $iterations =~ ^[1-9][0-9]*$ ]] || { echo "Expected a positive iteration count" >&2; exit 2; }

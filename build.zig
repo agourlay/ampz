@@ -16,10 +16,10 @@ pub fn build(b: *std.Build) void {
     if (replay != null) {
         const filter = if (filters.len == 1) filters[0] else "";
         const name = std.mem.cutPrefix(u8, filter, "parser_fuzz.test.") orelse filter;
-        for ([_][]const u8{ "fuzz WAV reader", "fuzz MP3 decoder", "fuzz MP3 file" }) |target_name| {
+        for ([_][]const u8{ "fuzz WAV reader", "fuzz MP3 decoder", "fuzz MP3 file", "fuzz FLAC reader" }) |target_name| {
             if (std.mem.eql(u8, name, target_name)) break;
         } else {
-            test_step.dependOn(&b.addFail("Replay requires one exact -Dtest-filter: fuzz WAV reader, fuzz MP3 decoder, or fuzz MP3 file").step);
+            test_step.dependOn(&b.addFail("Replay requires one exact -Dtest-filter: fuzz WAV reader, fuzz MP3 decoder, fuzz MP3 file, or fuzz FLAC reader").step);
             return;
         }
     }

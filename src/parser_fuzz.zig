@@ -329,3 +329,34 @@ test "complete gapless MP3 output matches FFmpeg PCM" {
         try testing.expectEqual(clip.pcm.len / 2, checked);
     }
 }
+
+test "fuzz FLAC reader" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try runFuzz(tmp.dir, fuzzFlac, .{ .corpus = &.{ seed(@embedFile("fixtures/mono.flac")), seed(@embedFile("fixtures/stereo.flac")), seed(@embedFile("fixtures/variable.flac")) } });
+}
+
+fn fuzzFlac(dir: std.Io.Dir, smith: *testing.Smith) !void {
+    var input: [max_input]u8 = undefined;
+    const bytes = input[0..smith.slice(&input)];
+    try dir.writeFile(testing.io, .{ .sub_path = "audio.flac", .data = bytes });
+    var song = Song.load(testing.allocator, testing.io, dir, "audio.flac") catch |err| switch (err) {
+        error.InvalidFlac, error.UnsupportedFlacFormat, error.UnsupportedFlacChannelMask => return,
+        else => return err,
+    };
+    defer song.deinit(testing.allocator);
+    const track = &song.flac;
+    try testing.expect(track.length != 0);
+    var first: [2]i16 = undefined;
+    const sample = first[0..track.format.channels];
+    try track.read(0, sample);
+    var buf: [2]i16 = undefined;
+    for ([_]usize{ track.length / 2, track.length - 1, 0 }) |pos| {
+        track.read(pos, buf[0..sample.len]) catch |err| switch (err) {
+            error.InvalidFlac => return,
+            else => return err,
+        };
+    }
+    try testing.expectEqualSlices(i16, sample, buf[0..sample.len]);
+    try testing.expectError(error.InvalidFrameRange, track.read(track.length, sample));
+}
