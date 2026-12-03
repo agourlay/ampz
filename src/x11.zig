@@ -441,7 +441,7 @@ pub const Display = struct {
         put16(w, 22, 1);
         put32(w, 28, 2 | 2048);
         put32(w, 32, self.pixel(@import("theme.zig").canvas));
-        put32(w, 36, 1 | 4 | (1 << 15) | (1 << 17)); // key, mouse, expose, structure
+        put32(w, 36, 1 | 4 | 8 | (1 << 8) | (1 << 15) | (1 << 17)); // KeyPress, ButtonPress/Release, Button1Motion, Exposure, StructureNotify
         try self.setTitle(null);
         try self.setIcon();
         try self.property(67, 31, 8, "ampz\x00Ampz\x00"); // WM_CLASS
@@ -666,6 +666,15 @@ pub const Display = struct {
         put32(b, 12, d.utf8_atom);
         put32(b, 20, @intCast((limit + 3) / 4));
         try d.flush();
+    }
+
+    pub fn requestDragState(d: *Display) !u16 {
+        const attrs = try d.req(3, 0, 8); // GetWindowAttributes includes ancestor viewability.
+        put32(attrs, 4, d.window);
+        const pointer = try d.req(38, 0, 8); // QueryPointer includes the current button mask.
+        put32(pointer, 4, d.window);
+        try d.flush();
+        return d.sequence;
     }
 
     fn setIcon(d: *Display) !void {
