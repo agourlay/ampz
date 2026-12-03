@@ -466,24 +466,16 @@ test "LAME CRC-protected Info frame preserves gapless length" {
 
 test "stacked APEv2 and ID3v1 tags stay outside the audio frame index" {
     const stereo = @embedFile("fixtures/stereo.mp3").*;
-    // An attached binary item containing a valid stream of a different sample rate.
-    const value = "sample.mp3\x00" ++ @embedFile("fixtures/mono.mp3").*;
-    const item = std.mem.toBytes(std.mem.nativeToLittle(u32, value.len)) ++ "\x02\x00\x00\x00" ++ "Sample\x00" ++ value;
-    const common = "APETAGEX" ++ "\xd0\x07\x00\x00" ++ std.mem.toBytes(std.mem.nativeToLittle(u32, item.len + 32)) ++ "\x01\x00\x00\x00";
-    const reserved: [8]u8 = @splat(0);
-    const header = common ++ "\x00\x00\x00\xa0" ++ reserved;
-    const footer = common ++ "\x00\x00\x00\x80" ++ reserved;
-    const standalone_footer = common ++ "\x00\x00\x00\x00" ++ reserved;
-    const id3v1 = "TAG" ++ @as([125]u8, @splat(0));
+    const tags = @import("fixtures/mp3_tags.zig");
 
     const io = std.testing.io;
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
-    try dir.dir.writeFile(io, .{ .sub_path = "art.mp3", .data = stereo ++ header ++ item ++ footer ++ id3v1 });
+    try dir.dir.writeFile(io, .{ .sub_path = "art.mp3", .data = stereo ++ tags.ape ++ tags.id3v1 });
     var song = try Mp3Song.load(std.testing.allocator, io, dir.dir, "art.mp3");
     defer song.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 7056), song.length);
-    try std.testing.expectEqualSlices(u8, &stereo, mp3.withoutTrailingTags(stereo ++ id3v1 ++ item ++ standalone_footer));
+    try std.testing.expectEqualSlices(u8, &stereo, mp3.withoutTrailingTags(stereo ++ tags.id3v1 ++ tags.ape_footer_only));
     const id3_flags_and_size = "\x04\x00\x10\x00\x00\x00\x02";
     const appended_id3 = "ID3" ++ id3_flags_and_size ++ "\x00\x00" ++ "3DI" ++ id3_flags_and_size;
     try std.testing.expectEqualSlices(u8, &stereo, mp3.withoutTrailingTags(stereo ++ appended_id3));
@@ -497,11 +489,7 @@ test "appended ID3v2.4 metadata with an embedded TAG marker is indexed once" {
     defer arena.deinit();
     const alloc = arena.allocator();
 
-    const title = "TIT2\x00\x00\x00\x10\x00\x00\x03Evening session";
-    const comment = "COMM\x00\x00\x00\x7b\x00\x00\x03eng\x00TAG" ++ @as([115]u8, @splat(' '));
-    const body = title ++ comment;
-    const flags_size = [_]u8{ 4, 0, 0x10, 0, 0, body.len / 128, body.len % 128 };
-    const appended = "ID3" ++ flags_size ++ body ++ "3DI" ++ flags_size;
+    const appended = @import("fixtures/mp3_tags.zig").appended;
     try std.testing.expectEqualStrings("TAG", appended[appended.len - 128 ..][0..3]);
     const ordinary = @embedFile("fixtures/mono.mp3");
     const audio = ordinary[mp3.tagSize(ordinary)..];
@@ -709,12 +697,19 @@ test "FLAC library, duration and sample-exact reads across frames and seeks" {
             for (out, pos * ch..) |s, i| try t.expectEqual(std.mem.readInt(i16, pcm[i * 2 ..][0..2], .little), s);
             pos += count;
         }
-        for ([_]usize{ length - 1, 0, length / 2, 255, 256, 1023 }) |start| {
-            try song.flac.read(start, buf[0..ch]);
-            for (buf[0..ch], start * ch..) |s, i| try t.expectEqual(std.mem.readInt(i16, pcm[i * 2 ..][0..2], .little), s);
-        }
         try t.expectError(error.InvalidFrameRange, song.flac.read(length, buf[0..ch]));
         try song.flac.read(length, buf[0..0]);
+
+        // The first seek must build its own index, independently of sequential playback.
+        var seek_song = try Song.load(t.allocator, t.io, tmp.dir, track.path);
+        defer seek_song.deinit(t.allocator);
+        for ([_]usize{ length - 1, 0, length / 2, 255, 256, 1023 }) |start| {
+            try seek_song.flac.prepareSeek(t.io, start);
+            try t.expect(seek_song.flac.indexed > start);
+            try seek_song.flac.read(start, buf[0..ch]);
+            for (buf[0..ch], start * ch..) |s, i| try t.expectEqual(std.mem.readInt(i16, pcm[i * 2 ..][0..2], .little), s);
+        }
+        try t.expectError(error.InvalidFrameRange, seek_song.flac.prepareSeek(t.io, length));
     }
 }
 

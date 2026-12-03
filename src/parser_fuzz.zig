@@ -5,6 +5,8 @@ const mp3 = @import("mp3.zig");
 const Song = @import("player.zig").Song;
 const Wav = @import("wav.zig").Wav;
 const library = @import("library.zig");
+const search = @import("search.zig");
+const mp3_tags = @import("fixtures/mp3_tags.zig");
 
 const max_input = 16 * 1024;
 
@@ -57,14 +59,83 @@ test "all MP3 corpus files load and decode every indexed audio frame" {
     }
 }
 
+const stereo_extensible = @embedFile("fixtures/stereo-extensible.wav");
+
+// Field offsets are relative to the fixture's fmt payload, after the RIFF and chunk headers.
+fn extensibleWithField(comptime offset: usize, comptime value: anytype) [stereo_extensible.len]u8 {
+    var file = stereo_extensible[0..stereo_extensible.len].*;
+    std.mem.writeInt(@TypeOf(value), file[20 + offset ..][0..@sizeOf(@TypeOf(value))], value, .little);
+    return file;
+}
+
+// Keep the declared byte rate consistent so only the rate or alignment check can reject the file.
+fn extensibleWithRateAndAlignment(comptime rate: u32, comptime alignment: u16) [stereo_extensible.len]u8 {
+    var file = extensibleWithField(4, rate);
+    std.mem.writeInt(u32, file[28..32], rate * alignment, .little);
+    std.mem.writeInt(u16, file[32..34], alignment, .little);
+    return file;
+}
+
+fn wavWithChunks(comptime chunks: []const u8) []const u8 {
+    const body = "WAVE" ++ chunks;
+    return "RIFF" ++ std.mem.toBytes(std.mem.nativeToLittle(u32, body.len)) ++ body;
+}
+
+const invalid_wavs = blk: {
+    // The fixture contains a 40-byte fmt payload, a padded JUNK chunk, then data.
+    const fmt = stereo_extensible[12..60];
+    const data = stereo_extensible[72..];
+    const pcm = @embedFile("fixtures/mono.wav");
+    break :blk [_]struct { bytes: []const u8, err: anyerror }{
+        // The odd-sized fmt chunks have their required pad byte before data.
+        .{ .bytes = wavWithChunks("fmt \x0f\x00\x00\x00" ++ pcm[20..35] ++ "\x00" ++ pcm[48..]), .err = error.InvalidWav },
+        .{ .bytes = wavWithChunks("fmt \x27\x00\x00\x00" ++ stereo_extensible[20..59] ++ "\x00" ++ data), .err = error.InvalidWav },
+        .{ .bytes = &extensibleWithRateAndAlignment(0, 4), .err = error.InvalidWav }, // zero sample rate
+        .{ .bytes = &extensibleWithField(8, @as(u32, 1)), .err = error.InvalidWav }, // inconsistent byte rate
+        .{ .bytes = &extensibleWithRateAndAlignment(16000, 1), .err = error.InvalidWav }, // wrong frame alignment
+        .{ .bytes = &extensibleWithField(2, @as(u16, 3)), .err = error.UnsupportedWavFormat }, // unsupported channel count
+        .{ .bytes = &extensibleWithField(14, @as(u16, 24)), .err = error.UnsupportedWavFormat }, // 16 valid bits in 24
+        .{ .bytes = &extensibleWithField(18, @as(u16, 24)), .err = error.UnsupportedWavFormat }, // 24 valid bits in 16
+        .{ .bytes = &extensibleWithField(18, @as(u16, 8)), .err = error.UnsupportedWavFormat }, // unsupported valid depth
+        .{ .bytes = &extensibleWithField(16, @as(u16, 21)), .err = error.InvalidWav },
+        .{ .bytes = &extensibleWithField(16, @as(u16, 23)), .err = error.InvalidWav }, // exceeds the fmt chunk
+        .{ .bytes = &extensibleWithField(24, @as(u32, 3)), .err = error.UnsupportedWavFormat }, // IEEE float GUID
+        .{ .bytes = &extensibleWithField(20, @as(u32, (1 << 18) | 1)), .err = error.UnsupportedWavFormat },
+        .{ .bytes = &extensibleWithField(20, @as(u32, 1)), .err = error.InvalidWav },
+        .{ .bytes = wavWithChunks(fmt ++ fmt ++ data), .err = error.InvalidWav },
+        .{ .bytes = wavWithChunks(fmt ++ data ++ data), .err = error.InvalidWav },
+        .{ .bytes = wavWithChunks(data), .err = error.InvalidWav }, // missing fmt
+        .{ .bytes = wavWithChunks(fmt), .err = error.InvalidWav }, // missing data
+        .{ .bytes = wavWithChunks(fmt ++ data ++ "JUN"), .err = error.InvalidWav }, // partial chunk header
+        .{ .bytes = stereo_extensible[0 .. stereo_extensible.len - 1], .err = error.InvalidWav }, // RIFF extends past EOF
+        .{ .bytes = wavWithChunks(fmt ++ data[0 .. data.len - 1]), .err = error.InvalidWav }, // data extends past RIFF
+        .{ .bytes = wavWithChunks(fmt ++ "data\x02\x00\x00\x00\x00\x00"), .err = error.InvalidWav }, // partial stereo frame
+        .{ .bytes = wavWithChunks(fmt ++ "data\x00\x00\x00\x00"), .err = error.EmptyTrack },
+    };
+};
+
+test "invalid WAV corpus files return their expected errors" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for (invalid_wavs) |case| {
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "audio.wav", .data = case.bytes });
+        try testing.expectError(case.err, Wav.open(testing.io, tmp.dir, "audio.wav"));
+    }
+}
+
 test "fuzz WAV reader" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try runFuzz(tmp.dir, fuzzWav, .{ .corpus = &.{
-        seed(@embedFile("fixtures/mono.wav")),   seed(@embedFile("fixtures/stereo-extensible.wav")),
+    const invalid_seeds = comptime blk: {
+        var seeds: [invalid_wavs.len][]const u8 = undefined;
+        for (invalid_wavs, &seeds) |case, *item| item.* = seed(case.bytes);
+        break :blk seeds;
+    };
+    try runFuzz(tmp.dir, fuzzWav, .{ .corpus = &(.{
+        seed(@embedFile("fixtures/mono.wav")),   seed(stereo_extensible),
         seed(@embedFile("fixtures/mono24.wav")), seed(@embedFile("fixtures/stereo24.wav")),
         seed(&.{ 3, 4, 4, 1, 0, 7 }),            seed(&.{ 2, 0, 0x80 }),
-    } });
+    } ++ invalid_seeds) });
 }
 
 test "WAV corpus files open with their expected channels and samples" {
@@ -180,6 +251,7 @@ fn checkWavReads(wav: Wav, pcm: []const u8) !void {
     }
     try testing.expectError(error.InvalidFrameRange, wav.read(wav.length, buf[0..ch]));
     try wav.read(wav.length, buf[0..0]);
+    try testing.expectError(error.InvalidFrameRange, wav.read(wav.length + 1, buf[0..0]));
     if (ch == 2) try testing.expectError(error.InvalidFrameRange, wav.read(0, buf[0..1]));
 }
 
@@ -209,7 +281,30 @@ fn fuzzDecoder(_: void, smith: *testing.Smith) !void {
 test "fuzz MP3 file" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    try runFuzz(tmp.dir, fuzzMp3File, .{ .corpus = &(mp3_corpus ++ .{ seed(&.{ 1, 255, 255 }), seed(&.{ 0, 42, 0 }) }) });
+    const stereo = @embedFile("fixtures/stereo.mp3");
+    const escaped_seeds = comptime blk: {
+        const mono = @embedFile("fixtures/mono.mp3");
+        const audio = mono[mp3.tagSize(mono)..];
+        var seeds: [mp3_tags.unsynchronised.len][]const u8 = undefined;
+        for (mp3_tags.unsynchronised, &seeds) |tag, *item| item.* = seed(tag ++ audio);
+        break :blk seeds;
+    };
+    try runFuzz(tmp.dir, fuzzMp3File, .{ .corpus = &(mp3_corpus ++ escaped_seeds ++ .{
+        seed(stereo ++ mp3_tags.ape ++ mp3_tags.id3v1),
+        seed(stereo ++ mp3_tags.appended ++ mp3_tags.id3v1),
+        seed(&.{ 1, 255, 255 }),
+        seed(&.{ 0, 42, 0 }),
+        seed(&.{0}),
+        seed(&.{1}),
+        seed(&.{2}),
+        seed(&.{3}),
+        seed(&.{4}),
+        seed(&.{5}),
+        seed(&.{ 2, 1 }),
+        seed(&.{ 3, 3 }),
+        seed(&.{ 4, 4 }),
+        seed(&.{0x40}),
+    }) });
 }
 
 test "MP3 loader releases allocations when indexing is interrupted" {
@@ -266,31 +361,82 @@ const clips = [_]Clip{
     .{ .audio = @embedFile("fixtures/stereo.mp3"), .pcm = @embedFile("fixtures/stereo.s16le"), .channels = 2 },
 };
 
+fn makeTitleTag(arena: std.mem.Allocator, choice: u8, suffix_bytes: []const u8) !struct { data: []const u8, text: []const u8, artist: ?[]const u8 = null } {
+    if (choice & 0x40 != 0) return .{
+        .data = mp3_tags.unsynchronised[choice % mp3_tags.unsynchronised.len],
+        .text = "ÿà",
+        .artist = "A",
+    };
+    // Each wire prefix includes the ID3 encoding byte.
+    const latin1 = "\x00Caf\xe9";
+    const utf8 = "\x03Café";
+    const utf16le = "\x01\xff\xfeC\x00a\x00f\x00\xe9\x00";
+    const utf16be = "\x02\x00C\x00a\x00f\x00\xe9";
+    const titles = [_]struct { text: []const u8, wire: []const u8 }{
+        .{ .text = "Café", .wire = latin1 },
+        .{ .text = "Café", .wire = utf8 },
+        .{ .text = "Café", .wire = utf16le },
+        .{ .text = "Café", .wire = utf16be },
+        .{ .text = "Café🎶", .wire = utf16le ++ "\x3c\xd8\xb6\xdf" },
+        .{ .text = "Café🎶", .wire = utf16be ++ "\xd8\x3c\xdf\xb6" },
+    };
+    const title = titles[choice % titles.len];
+    // Keep both ID3v2.4 sizes below 128 so they fit in one synchsafe digit.
+    var suffix_buf: [40]u8 = undefined;
+    const suffix = suffix_buf[0..@min(suffix_bytes.len, suffix_buf.len)];
+    var encoded_buf: [100]u8 = undefined;
+    var encoded = std.Io.Writer.fixed(&encoded_buf);
+    try encoded.writeAll(title.wire);
+    for (suffix, suffix_bytes[0..suffix.len]) |*c, b| {
+        c.* = 'a' + b % 26;
+        switch (title.wire[0]) {
+            1 => try encoded.writeInt(u16, c.*, .little),
+            2 => try encoded.writeInt(u16, c.*, .big),
+            else => try encoded.writeByte(c.*),
+        }
+    }
+    const name = try std.mem.concat(arena, u8, &.{ title.text, suffix });
+    // Both versions support Latin-1 and UTF-16 with BOM.
+    const version: u8 = if (title.wire[0] <= 1 and choice & 0x80 == 0) 3 else 4;
+    const tag = "ID3" ++ .{version} ++ "\x00\x00\x00\x00\x00" ++ .{@as(u8, @intCast(10 + encoded.end))};
+    const field = "TIT2\x00\x00\x00" ++ .{@as(u8, @intCast(encoded.end))} ++ "\x00\x00";
+    return .{ .data = try std.mem.concat(arena, u8, &.{ tag, field, encoded.buffered() }), .text = name };
+}
+
 fn checkTaggedClip(dir: std.Io.Dir, arena: std.mem.Allocator, bytes: []const u8) !void {
-    const clip = clips[if (bytes.len == 0) 0 else bytes[0] & 1];
+    const choice = if (bytes.len == 0) 0 else bytes[0];
+    const clip = clips[choice & 1];
     const audio = clip.audio[mp3.tagSize(clip.audio)..];
-    var title: [65]u8 = undefined;
-    title[0] = 'T';
-    for (bytes, title[1..][0..bytes.len]) |b, *c| c.* = 'a' + b % 26;
-    const name = title[0 .. 1 + bytes.len];
-    const tag_len: u8 = @intCast(11 + name.len);
-    const tag = "ID3\x03\x00\x00\x00\x00\x00" ++ .{tag_len};
-    const field = "TIT2\x00\x00\x00" ++ .{@as(u8, @intCast(name.len + 1))} ++ "\x00\x00\x00";
-    const tail = "TAG" ++ @as([125]u8, @splat(0));
-    const file = try std.mem.concat(arena, u8, &.{ tag, field, name, audio, tail });
+    const title = try makeTitleTag(arena, choice, if (bytes.len > 0) bytes[1..] else "");
+    const tails = [_]struct { bytes: []const u8, title: ?[]const u8 = null }{
+        .{ .bytes = mp3_tags.id3v1 },
+        .{ .bytes = mp3_tags.ape ++ mp3_tags.id3v1 },
+        .{ .bytes = mp3_tags.id3v1 ++ mp3_tags.ape_footer_only },
+        .{ .bytes = mp3_tags.id3v1 ++ mp3_tags.appended, .title = "Evening session" },
+        .{ .bytes = mp3_tags.appended ++ mp3_tags.ape ++ mp3_tags.id3v1, .title = "Evening session" },
+    };
+    const stack = if (bytes.len > 1) bytes[1] % tails.len else 0;
+    const tail = tails[stack];
+    const file = try std.mem.concat(arena, u8, &.{ title.data, audio, tail.bytes });
+    const audio_start = title.data.len;
+    const stripped = mp3.withoutTrailingTags(file);
+    try testing.expect(stripped.len >= audio_start);
+    try testing.expectEqualSlices(u8, audio, stripped[audio_start..]);
     try dir.writeFile(testing.io, .{ .sub_path = "audio.mp3", .data = file });
     const entry = try scan(dir, arena);
-    try testing.expectEqualStrings(name, entry.title);
+    try testing.expectEqualStrings(tail.title orelse title.text, entry.title);
+    if (tail.title == null) {
+        if (title.artist) |artist| try testing.expectEqualStrings(artist, entry.artist);
+    }
     var song = try Song.load(testing.allocator, testing.io, dir, entry.path);
     defer song.deinit(testing.allocator);
     const track = song.mp3;
     try testing.expectEqual(clip.channels, track.format.channels);
     try testing.expectEqual(clip.pcm.len, track.length * clip.channels * 2);
-    const audio_start = tag.len + field.len + name.len;
     for (track.frames) |offset| {
-        try testing.expect(offset >= audio_start and offset < file.len - tail.len);
+        try testing.expect(offset >= audio_start and offset < audio_start + audio.len);
         const h = mp3.Header.parse(file[offset..]) orelse return error.InvalidIndex;
-        try testing.expect(offset + h.size <= file.len - tail.len);
+        try testing.expect(offset + h.size <= audio_start + audio.len);
     }
     const target = if (bytes.len >= 3) std.mem.readInt(u16, bytes[1..3], .little) % track.length else 0;
     const frame = (track.lead + target) / track.format.samples();
@@ -343,16 +489,74 @@ test "complete gapless MP3 output matches FFmpeg PCM" {
 }
 
 test "fuzz FLAC reader" {
-    var tmp = testing.tmpDir(.{});
+    var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    try runFuzz(tmp.dir, fuzzFlac, .{ .corpus = &.{ seed(@embedFile("fixtures/mono.flac")), seed(@embedFile("fixtures/stereo.flac")), seed(@embedFile("fixtures/variable.flac")), seed(@embedFile("fixtures/mono24.flac")), seed(@embedFile("fixtures/stereo24.flac")) } });
+    try runFuzz(tmp.dir, fuzzFlac, .{ .corpus = &.{
+        seed(@embedFile("fixtures/mono.flac")),   seed(@embedFile("fixtures/stereo.flac")),   seed(@embedFile("fixtures/variable.flac")),
+        seed(@embedFile("fixtures/mono24.flac")), seed(@embedFile("fixtures/stereo24.flac")), seed(&.{ 1, 23, 45 }),
+        seed(&.{4}),                              seed(&.{5}),
+    } });
+}
+
+fn checkFlacTags(dir: std.Io.Dir, arena: std.mem.Allocator, bytes: []const u8) !void {
+    const original = @embedFile("fixtures/variable.flac");
+    // Replace the final Vorbis comment block, preserving STREAMINFO and all audio frames.
+    const audio_start = 46 + @as(usize, std.mem.readInt(u24, original[43..46], .big));
+    var title_buf: [65]u8 = undefined;
+    title_buf[0] = 'T';
+    for (bytes, title_buf[1..][0..bytes.len]) |b, *c| c.* = 'a' + b % 26;
+    const title = title_buf[0 .. 1 + bytes.len];
+    const artists = [_]struct { name: []const u8, query: ?[]const u8 = null }{
+        .{ .name = "Lead" }, .{ .name = "Guest" },
+        .{ .name = "Zoë" },
+        .{ .name = "東京" },
+        .{ .name = "か\u{3099}く", .query = "がく" },
+        .{ .name = "がわ", .query = "か\u{3099}わ" },
+    };
+    const first = if (bytes.len > 0) bytes[0] % artists.len else 0;
+    const distance = if (bytes.len > 1) 1 + bytes[1] % (artists.len - 1) else 1;
+    const second = (first + distance) % artists.len;
+    const number: u16 = if (bytes.len >= 2) std.mem.readInt(u16, bytes[0..2], .little) else 1;
+    var number_buf: [5]u8 = undefined;
+    const track_number = try std.fmt.bufPrint(&number_buf, "{d}", .{number});
+    var metadata: std.Io.Writer.Allocating = .init(arena);
+    const w = &metadata.writer;
+    try w.writeInt(u32, 0, .little); // empty vendor
+    try w.writeInt(u32, 4, .little);
+    for ([_][]const u8{ "TITLE=", "ARTIST=", "ARTIST=", "TRACKNUMBER=" }, [_][]const u8{ title, artists[first].name, artists[second].name, track_number }) |key, value| {
+        try w.writeInt(u32, @intCast(key.len + value.len), .little);
+        try w.writeAll(key);
+        try w.writeAll(value);
+    }
+    var size: [3]u8 = undefined;
+    std.mem.writeInt(u24, &size, @intCast(w.end), .big);
+    const file = try std.mem.concat(arena, u8, &.{ original[0..43], &size, w.buffered(), original[audio_start..] });
+    try dir.writeFile(testing.io, .{ .sub_path = "audio.flac", .data = file });
+    const entry = try scan(dir, arena);
+    try testing.expectEqualStrings(title, entry.title);
+    const names = entry.artistNames();
+    try testing.expectEqual(2, names.len);
+    try testing.expectEqualStrings(artists[first].name, names[0]);
+    try testing.expectEqualStrings(artists[second].name, names[1]);
+    try testing.expectEqual(number, entry.number);
+
+    const artist = artists[first].query orelse artists[first].name;
+    const query = try std.mem.join(arena, " ", &.{ title, artist });
+    try testing.expect(search.matches(&entry, query));
+    try testing.expect(search.matches(&entry, try std.mem.join(arena, " ", &.{ artist, title })));
+    try testing.expect(!search.matches(&entry, try std.mem.concat(arena, u8, &.{ query, " #" })));
+    try testing.expect(!search.matches(&entry, try std.mem.concat(arena, u8, &.{ "# ", query })));
 }
 
 fn fuzzFlac(dir: std.Io.Dir, smith: *testing.Smith) !void {
     var input: [max_input]u8 = undefined;
     const bytes = input[0..smith.slice(&input)];
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    if (bytes.len <= 64) try checkFlacTags(dir, arena.allocator(), bytes);
     try dir.writeFile(testing.io, .{ .sub_path = "audio.flac", .data = bytes });
-    var song = Song.load(testing.allocator, testing.io, dir, "audio.flac") catch |err| switch (err) {
+    const entry = try scan(dir, arena.allocator());
+    var song = Song.load(testing.allocator, testing.io, dir, entry.path) catch |err| switch (err) {
         error.InvalidFlac, error.UnsupportedFlacFormat, error.UnsupportedFlacChannelMask => return,
         else => return err,
     };
@@ -363,11 +567,13 @@ fn fuzzFlac(dir: std.Io.Dir, smith: *testing.Smith) !void {
     const sample = first[0..track.format.channels];
     try track.read(0, sample);
     var buf: [2]i32 = undefined;
-    for ([_]usize{ track.length / 2, track.length - 1, 0 }) |pos| {
-        track.read(pos, buf[0..sample.len]) catch |err| switch (err) {
+    try testing.expectError(error.InvalidFrameRange, track.prepareSeek(testing.io, track.length));
+    for ([_]usize{ track.length - 1, track.length / 2, 0 }) |pos| {
+        track.prepareSeek(testing.io, pos) catch |err| switch (err) {
             error.InvalidFlac => return,
             else => return err,
         };
+        try track.read(pos, buf[0..sample.len]);
     }
     try testing.expectEqualSlices(i32, sample, buf[0..sample.len]);
     try testing.expectError(error.InvalidFrameRange, track.read(track.length, sample));

@@ -352,30 +352,13 @@ test "UTF-16 titles decode supplementary glyphs and preserve text after an unpai
 }
 
 test "ID3 unsynchronisation preserves text and subsequent frame boundaries" {
-    // Tag-wide escaping in v2.2 and v2.3 can insert bytes anywhere, including
-    // inside artwork that we skip. Their frame lengths are unescaped lengths.
-    const v22 = "PIC\x00\x00\x03" ++ "\x01\xff\x00\xe1" ++
-        "TT2\x00\x00\x03" ++ "\x00\xff\x00\xe0" ++ "TP1\x00\x00\x02\x00A";
-    const v23 = "\x00\x00\x00\x06" ++ "\x00\x00\x00\x00\x00\x00" ++
-        "APIC\x00\x00\x00\x03\x00\x00" ++ "\x01\xff\x00\xe1" ++
-        "TIT2\x00\x00\x00\x03\x00\x00" ++ "\x00\xff\x00\xe0" ++ "TPE1\x00\x00\x00\x02\x00\x00\x00A";
-    // v2.4 records the on-disk length. This frame also has a data length indicator.
-    const v24 = "TIT2\x00\x00\x00\x08\x00\x03" ++ "\x00\x00\x00\x03" ++ "\x00\xff\x00\xe0" ++
-        "TPE1\x00\x00\x00\x02\x00\x00\x00A";
-    const cases = [_]struct { version: u8, flags: u8, body: []const u8 }{
-        .{ .version = 2, .flags = 0x80, .body = v22 }, .{ .version = 3, .flags = 0xc0, .body = v23 },
-        .{ .version = 4, .flags = 0, .body = v24 },    .{ .version = 4, .flags = 0x80, .body = v24 },
-    };
     const io = std.testing.io;
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    for (cases) |case| {
-        var tag: [128]u8 = undefined;
-        tag[0..10].* = .{ 'I', 'D', '3', case.version, 0, case.flags, 0, 0, 0, @intCast(case.body.len) };
-        @memcpy(tag[10..][0..case.body.len], case.body);
-        try dir.dir.writeFile(io, .{ .sub_path = "tagged.mp3", .data = tag[0 .. 10 + case.body.len] });
+    for (@import("fixtures/mp3_tags.zig").unsynchronised) |tag| {
+        try dir.dir.writeFile(io, .{ .sub_path = "tagged.mp3", .data = tag });
         const file = try dir.dir.openFile(io, "tagged.mp3", .{});
         defer file.close(io);
         var track: Track = .{ .path = "", .title = "", .artist = "", .album = "" };

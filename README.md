@@ -82,10 +82,10 @@ zig build test
 
 | Target | What it checks |
 | --- | --- |
-| `flac` | Opens fixed- and variable-block FLAC seeds, reads at the beginning, middle, and end, and checks that seeking back reproduces the first sample. Regression tests compare the mono and stereo reference clips sample for sample with their source PCM. |
-| `wav` | Opens ordinary and extensible 16-bit and 24-bit PCM files, including mono, stereo, explicit speaker assignments, and odd-sized metadata chunks. Compares full and out-of-order reads with known samples and checks errors at frame boundaries. |
+| `flac` | Scans Vorbis comments, checks title, artists, and track number, and searches the scanned metadata using both spellings of voiced Japanese kana. Seeks forward and backward in fixed- and variable-block recordings and checks the end boundary. Regression tests compare the mono and stereo reference clips with their source PCM, including after seeks. |
+| `wav` | Opens ordinary and extensible 16-bit and 24-bit PCM files, including mono, stereo, explicit speaker assignments, and odd-sized metadata chunks. Compares full and out-of-order reads with known samples and checks errors at frame boundaries. Regression cases check the specific errors for short format headers, inconsistent PCM fields, and malformed chunks. |
 | `mp3-decoder` | Starts from six MP3 fixtures, checks that the frame scanner advances within the input, and decodes up to 16 consecutive frames with the same decoder to exercise the bit reservoir. |
-| `mp3-file` | Scans tags, loads tracks, and checks frame offsets and trimmed duration. For tagged variants of the mono and stereo reference clips, compares decoding after a seek with sequential decoding and saved FFmpeg PCM. |
+| `mp3-file` | Checks titles encoded in Latin-1, UTF-8, and both UTF-16 byte orders, and reads title and artist fields from unsynchronised ID3v2.2, v2.3, and v2.4 tags. Verifies that stripping stacked APE and ID3 tags recovers the original audio, checks frame offsets and trimmed duration, and compares decoding after a seek with sequential decoding and saved FFmpeg PCM. |
 
 ```sh
 bash scripts/fuzz.sh flac 10000
