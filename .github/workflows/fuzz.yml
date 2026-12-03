@@ -18,8 +18,8 @@ jobs:
       matrix:
         target: [wav, mp3-decoder, mp3-file, flac]
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - uses: xyzzylabs/setup-zig@c0fdcf100ed8a4e5619d2bf55fae0bf0dab9ba0a # v1.0.7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: xyzzylabs/setup-zig@fb55ba04635dd082fd00079dc49c67e643292e40 # v1.0.8
         with:
           version: 0.17.1
       - name: Run bounded campaign
@@ -28,7 +28,7 @@ jobs:
         run: bash scripts/fuzz.sh "${{ matrix.target }}" 10000
       - name: Preserve failure diagnostics
         if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzz-${{ matrix.target }}-${{ github.run_attempt }}
           include-hidden-files: true
