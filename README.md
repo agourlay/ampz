@@ -94,7 +94,7 @@ bash scripts/fuzz.sh mp3-decoder 10000
 bash scripts/fuzz.sh mp3-file 10000
 ```
 
-CI runs 10,000 iterations per target on every pull request. A newer run on the same pull request cancels the previous one.
+CI runs the unit tests and a short fuzz smoke test on pushes and pull requests. Run `zig build test --fuzz=1000` locally to reproduce it. Pull requests also run a separate 10,000-iteration campaign per target. A newer run on the same pull request cancels the previous campaign.
 
 The runner defaults to 10,000 iterations and a 15-minute timeout per target. Set `FUZZ_TIMEOUT` to change the timeout. Each input is limited to 16 KiB. Reports are written to `.zig-cache/fuzz-reports/<target>.log`. The ordinary test suite also compares every trimmed sample of the two MP3 reference clips with FFmpeg output, allowing a difference of one signed 16-bit PCM unit, and checks allocation cleanup during MP3 loading.
 

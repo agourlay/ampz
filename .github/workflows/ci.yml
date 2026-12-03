@@ -28,5 +28,9 @@ jobs:
           "$RUNNER_TEMP/zlint" --deny-warnings
       - name: Build
         run: zig build --summary all
-      - name: Test
-        run: zig build test --summary all
+      - name: Unit tests and fuzz smoke test
+        shell: bash
+        run: |
+          zig build test --fuzz=1000 --summary all --color off 2>&1 | tee "$RUNNER_TEMP/zig-test.log"
+          # Zig 0.17.1 can report a fuzz worker error after deciding the build exit status.
+          if grep -q '^error:' "$RUNNER_TEMP/zig-test.log"; then exit 1; fi
