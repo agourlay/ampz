@@ -421,7 +421,7 @@ test "tagged folder to trimmed mono and stereo PCM" {
     try dir.dir.writeFile(io, .{ .sub_path = "ignore.txt", .data = "" });
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const tracks = try @import("library.zig").scan(arena.allocator(), io, dir.dir);
+    const tracks = try @import("library.zig").scan(arena.allocator(), std.testing.allocator, io, dir.dir);
     try std.testing.expectEqual(@as(usize, 2), tracks.len);
     try std.testing.expectEqualStrings("Low rate", tracks[0].title);
     try std.testing.expectEqualStrings("Two tones", tracks[1].title);
@@ -500,7 +500,7 @@ test "appended ID3v2.4 metadata with an embedded TAG marker is indexed once" {
     const combined = try std.mem.concat(alloc, u8, &.{ audio, appended, &legacy });
     try std.testing.expectEqualSlices(u8, audio, mp3.withoutTrailingTags(combined));
     try dir.dir.writeFile(io, .{ .sub_path = "evening.mp3", .data = combined });
-    const tracks = try @import("library.zig").scan(alloc, io, dir.dir);
+    const tracks = try @import("library.zig").scan(alloc, std.testing.allocator, io, dir.dir);
     try std.testing.expectEqualStrings("Evening session", tracks[0].title);
     try std.testing.expectEqualStrings("Artist", tracks[0].artist);
     var song = try Mp3Song.load(std.testing.allocator, io, dir.dir, tracks[0].path);
@@ -521,7 +521,7 @@ test "appended ID3v2.4 updates inherit earlier fields and replacements use the f
     const original = @embedFile("fixtures/mono.mp3").*;
     try dir.dir.writeFile(io, .{ .sub_path = "a.mp3", .data = original ++ "ID3" ++ update ++ ext ++ title ++ "3DI" ++ update });
     try dir.dir.writeFile(io, .{ .sub_path = "b.mp3", .data = original ++ "ID3" ++ replacement ++ title ++ "3DI" ++ replacement });
-    const tracks = try @import("library.zig").scan(arena.allocator(), io, dir.dir);
+    const tracks = try @import("library.zig").scan(arena.allocator(), std.testing.allocator, io, dir.dir);
     try std.testing.expectEqual(@as(usize, 2), tracks.len);
     for (tracks) |track| {
         try std.testing.expectEqualStrings("Final", track.title);
@@ -634,7 +634,7 @@ test "WAV library track streams stereo PCM from a frame offset with volume and b
     try dir.dir.writeFile(io, .{ .sub_path = path, .data = file });
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const tracks = try @import("library.zig").scan(arena.allocator(), io, dir.dir);
+    const tracks = try @import("library.zig").scan(arena.allocator(), std.testing.allocator, io, dir.dir);
     try std.testing.expectEqual(1, tracks.len);
     try std.testing.expectEqualStrings("Artist", tracks[0].artist);
     try std.testing.expectEqualStrings("Album", tracks[0].album);
@@ -671,7 +671,7 @@ test "FLAC library, duration and sample-exact reads across frames and seeks" {
     try tmp.dir.createDirPath(t.io, "Solo/Album");
     try tmp.dir.writeFile(t.io, .{ .sub_path = "Solo/Album/Mono.FLAC", .data = @embedFile("fixtures/mono.flac") });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "stereo.flac", .data = @embedFile("fixtures/stereo.flac") });
-    const tracks = try @import("library.zig").scan(arena.allocator(), t.io, tmp.dir);
+    const tracks = try @import("library.zig").scan(arena.allocator(), t.allocator, t.io, tmp.dir);
     try t.expectEqual(2, tracks.len);
     try t.expectEqualStrings("ampz", tracks[0].artist);
     try t.expectEqualStrings("Test signals", tracks[0].album);
@@ -720,7 +720,7 @@ test "variable FLAC with unknown duration, speaker assignments and repeated arti
     try tmp.dir.writeFile(t.io, .{ .sub_path = "variable.flac", .data = @embedFile("fixtures/variable.flac") });
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    const tracks = try @import("library.zig").scan(arena.allocator(), t.io, tmp.dir);
+    const tracks = try @import("library.zig").scan(arena.allocator(), t.allocator, t.io, tmp.dir);
     try t.expectEqualStrings("Lead, Guest", tracks[0].artist);
     try t.expect(tracks[0].hasArtist("Guest"));
     try t.expectEqual(2, tracks[0].disc);
@@ -781,7 +781,7 @@ test "long FLAC title and padded speaker mask survive library scanning and playb
     std.mem.writeInt(u24, &size, @intCast(w.buffered().len), .big);
     const file = try std.mem.concat(alloc, u8, &.{ original[0..43], &size, w.buffered(), original[start..] });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "long.flac", .data = file });
-    const tracks = try @import("library.zig").scan(alloc, t.io, tmp.dir);
+    const tracks = try @import("library.zig").scan(alloc, t.allocator, t.io, tmp.dir);
     try t.expectEqual(title.len, tracks[0].title.len);
     try t.expectEqualStrings(title, tracks[0].title);
     var song = try Song.load(t.allocator, t.io, tmp.dir, "long.flac");

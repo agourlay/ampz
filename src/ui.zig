@@ -276,6 +276,20 @@ test "a drag survives while viewable and held, and recovers when its grab is los
     }
 }
 
+fn waitForTestFilter(app: *App) !void {
+    var fds = [_]sock.linux.pollfd{.{ .fd = app.filter_job.?.fd, .events = sock.linux.POLL.IN }};
+    try std.testing.expectEqual(1, sock.linux.poll(&fds, 1, 5000));
+    try std.testing.expect(fds[0].revents & sock.linux.POLL.IN != 0);
+}
+
+fn finishTestFilters(app: *App) !void {
+    while (app.filter_job != null) {
+        try waitForTestFilter(app);
+        app.filterReady();
+    }
+    try std.testing.expect(!app.filter_failed);
+}
+
 test "scrolling the focused track list keeps the keyboard cursor visible" {
     const t = std.testing;
     const tracks: [12]Track = @splat(.{ .path = "a.wav", .artist = "A", .album = "One", .title = "First" });
@@ -288,6 +302,8 @@ test "scrolling the focused track list keeps the keyboard cursor visible" {
     const pane = app.v.panes.getPtr(.tracks);
     try t.expect(try app.key('/', 0, 0));
     try t.expect(try app.key('F', 0, 0));
+    defer app.stopFilter();
+    try finishTestFilters(&app);
     try app.click(5, layout.side + 20, layout.start(.tracks), 0);
     try t.expect(pane.cursor < pane.scroll);
     const volume = layout.volumeSlider();
@@ -310,26 +326,59 @@ test "scrolling the focused track list keeps the keyboard cursor visible" {
 fn byName(_: void, a: []const u8, b: []const u8) bool {
     return std.ascii.lessThanIgnoreCase(a, b);
 }
+const TrackRows = struct {
+    indices: std.ArrayList(usize) = .empty,
+    album_artist: ?[]const u8 = null,
+    mixed_artists: bool = false,
+
+    fn collect(
+        alloc: std.mem.Allocator,
+        tracks: []const Track,
+        artist: ?[]const u8,
+        album: ?[]const u8,
+        query: search.Input,
+        reuse: std.ArrayList(usize),
+        obsolete: ?*const std.atomic.Value(bool),
+    ) !TrackRows {
+        var rows: TrackRows = .{ .indices = reuse };
+        errdefer rows.indices.deinit(alloc);
+        rows.indices.clearRetainingCapacity();
+        var buffer: search.Input.TermBuffer = undefined;
+        const terms = query.terms(&buffer);
+        for (tracks, 0..) |*track, i| {
+            // The desktop discards partial or completed results after superseding this request.
+            if (i % 64 == 0) if (obsolete) |flag| if (flag.load(.acquire)) break;
+            if (artist) |a| if (!track.hasArtist(a)) continue;
+            if (album) |name| {
+                if (!std.mem.eql(u8, name, track.album)) continue;
+                if (rows.album_artist) |credit| {
+                    if (!std.mem.eql(u8, credit, track.artist)) rows.mixed_artists = true;
+                } else rows.album_artist = track.artist;
+            }
+            if (search.matchesTerms(track, terms)) try rows.indices.append(alloc, i);
+        }
+        return rows;
+    }
+};
+
 const View = struct {
     alloc: std.mem.Allocator,
     tracks: []const Track,
     artists: std.ArrayList([]const u8) = .empty,
     albums: std.ArrayList([]const u8) = .empty,
-    visible: std.ArrayList(usize) = .empty,
+    filtered: TrackRows = .{},
     query: search.Input = .{},
     artist: ?[]const u8 = null,
     album: ?[]const u8 = null,
-    album_artist: ?[]const u8 = null,
-    mixed_artists: bool = false,
     panes: std.EnumArray(Pane, struct { cursor: usize = 0, scroll: usize = 0 }) = .initFill(.{}),
     fn deinit(v: *View) void {
         v.artists.deinit(v.alloc);
         v.albums.deinit(v.alloc);
-        v.visible.deinit(v.alloc);
+        v.filtered.indices.deinit(v.alloc);
     }
 
     fn load(alloc: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, stopping: *const std.atomic.Value(bool)) !View {
-        const tracks = try @import("library.zig").scanWhile(arena, io, dir, stopping);
+        const tracks = try @import("library.zig").scanWhile(arena, alloc, io, dir, stopping);
         var view: View = .{ .alloc = alloc, .tracks = tracks };
         errdefer view.deinit();
         try view.names("artist", &view.artists);
@@ -355,29 +404,16 @@ const View = struct {
         std.mem.sort([]const u8, list.items, {}, byName);
     }
     fn filter(v: *View) !void {
-        v.visible.clearRetainingCapacity();
-        v.album_artist = null;
-        v.mixed_artists = false;
-        for (v.tracks, 0..) |t, i| {
-            if (v.artist) |a| {
-                if (!t.hasArtist(a)) continue;
-            }
-            if (v.album) |a| {
-                if (!std.mem.eql(u8, a, t.album)) continue;
-                if (v.album_artist) |artist| {
-                    if (!std.mem.eql(u8, artist, t.artist)) v.mixed_artists = true;
-                } else v.album_artist = t.artist;
-            }
-            if (!search.matches(&t, v.query.text())) continue;
-            try v.visible.append(v.alloc, i);
-        }
+        const reuse = v.filtered.indices;
+        v.filtered = .{};
+        v.filtered = try TrackRows.collect(v.alloc, v.tracks, v.artist, v.album, v.query, reuse, null);
         v.panes.set(.tracks, .{});
     }
     fn total(v: *const View, p: Pane) usize {
         return switch (p) {
             .artists => v.artists.items.len + 1,
             .albums => v.albums.items.len + 1,
-            .tracks => v.visible.items.len,
+            .tracks => v.filtered.indices.items.len,
         };
     }
     fn reveal(v: *View, l: Layout, p: Pane) void {
@@ -385,7 +421,7 @@ const View = struct {
         const count = @max(1, l.rows(p));
         pane.scroll = std.math.clamp(pane.scroll, (pane.cursor + 1) -| count, pane.cursor);
     }
-    fn pick(v: *View, p: Pane, i: usize) !void {
+    fn select(v: *View, p: Pane, i: usize) !void {
         v.panes.getPtr(p).cursor = i;
         switch (p) {
             .artists => {
@@ -393,18 +429,17 @@ const View = struct {
                 v.album = null;
                 v.panes.set(.albums, .{});
                 try v.names("album", &v.albums);
-                try v.filter();
             },
-            .albums => {
-                v.album = if (i == 0) null else v.albums.items[i - 1];
-                try v.filter();
-            },
+            .albums => v.album = if (i == 0) null else v.albums.items[i - 1],
             .tracks => {},
         }
     }
 };
 
 const App = struct {
+    const FilterJob = @import("job.zig").Job(TrackRows.collect);
+    const TrackAction = union(enum) { activate, play, previous, next, toggle, move: isize };
+
     display: *Display,
     v: View,
     p: *Player,
@@ -419,6 +454,10 @@ const App = struct {
     message: []const u8 = "",
     dirty: bool = true,
     scanning: bool = false,
+    filter_job: ?FilterJob = null,
+    filter_obsolete: std.atomic.Value(bool) = .init(false),
+    pending_actions: std.ArrayList(TrackAction) = .empty,
+    filter_failed: bool = false,
     drag: union(enum) { none, volume, seek: usize } = .none,
     drag_dirty: bool = false,
     drag_check: ?u16 = null, // Sequence of QueryPointer, immediately after GetWindowAttributes.
@@ -434,9 +473,9 @@ const App = struct {
     }
 
     fn play(a: *App, row: usize) void {
-        if (row >= a.v.visible.items.len) return;
+        if (row >= a.v.filtered.indices.items.len) return;
         if (a.drag == .seek) a.drag = .none;
-        const id = a.v.visible.items[row];
+        const id = a.v.filtered.indices.items[row];
         a.v.panes.getPtr(.tracks).cursor = row;
         a.v.reveal(Layout.make(a.display), .tracks);
         a.message = "";
@@ -461,24 +500,24 @@ const App = struct {
         a.dirty = true;
     }
     fn step(a: *App, forward: bool) void {
-        if (a.v.visible.items.len == 0) return;
+        if (a.v.filtered.indices.items.len == 0) return;
         const id = a.p.track orelse {
             a.play(a.v.panes.get(.tracks).cursor);
             return;
         };
-        const row = std.mem.findScalar(usize, a.v.visible.items, id) orelse {
+        const row = std.mem.findScalar(usize, a.v.filtered.indices.items, id) orelse {
             a.play(a.v.panes.get(.tracks).cursor);
             return;
         };
         if (forward) {
-            if (row + 1 < a.v.visible.items.len) a.play(row + 1) else a.p.stopPlayback() catch |err| a.failed(err);
+            if (row + 1 < a.v.filtered.indices.items.len) a.play(row + 1) else a.p.stopPlayback() catch |err| a.failed(err);
         } else a.play(row -| 1);
         a.dirty = true;
     }
     fn advanceIfFinished(a: *App) void {
         const stream = if (a.p.stream) |*s| s else return;
-        if (!stream.finished or a.p.paused or a.drag == .seek) return;
-        if (a.v.visible.items.len == 0) a.p.stop() else a.step(true);
+        if (!stream.finished or a.p.paused or a.drag == .seek or a.filter_job != null) return;
+        if (a.v.filtered.indices.items.len == 0) a.p.stop() else a.step(true);
         a.dirty = true;
     }
     fn toggle(a: *App) void {
@@ -531,11 +570,97 @@ const App = struct {
         try d.label(x, 31, width, theme.text, .normal, input.text()[view.start..view.end]);
         if (a.searching) try d.rect(x + view.caret, 18, 1, 16, theme.accent);
     }
-    fn queryChanged(a: *App) !void {
+    fn requestFilter(a: *App) void {
+        a.filter_failed = false;
         a.last_click = null;
-        try a.v.filter();
+        a.pending_actions.clearRetainingCapacity();
+        a.v.panes.set(.tracks, .{});
+        a.dirty = true;
+        if (a.filter_job != null) {
+            a.filter_obsolete.store(true, .release);
+        } else if (a.v.tracks.len != 0) a.startFilter();
+    }
+
+    fn startFilter(a: *App) void {
+        const v = &a.v;
+        a.filter_obsolete.store(false, .release);
+        a.filter_job = FilterJob.start(a.p.io, .{
+            v.alloc, v.tracks, v.artist, v.album, v.query, v.filtered.indices, &a.filter_obsolete,
+        }) catch |err| {
+            v.filtered.indices.clearRetainingCapacity();
+            v.filtered.album_artist = null;
+            v.filtered.mixed_artists = false;
+            return a.filterFailed(err);
+        };
+        v.filtered = .{}; // The worker now owns the reusable row buffer.
+    }
+
+    fn moveCursor(a: *App, pane: Pane, delta: isize) void {
+        const cursor = &a.v.panes.getPtr(pane).cursor;
+        cursor.* = if (delta < 0) cursor.* -| @abs(delta) else @min(a.v.total(pane) -| 1, cursor.* +| @abs(delta));
+        a.v.reveal(Layout.make(a.display), pane);
+        a.last_click = null;
+    }
+
+    fn trackAction(a: *App, action: TrackAction) !void {
+        // Pausing the current track is independent of the result set unless
+        // an earlier command is still waiting to change the playing track.
+        if (a.filter_job != null and !(action == .toggle and a.p.track != null and a.pending_actions.items.len == 0)) {
+            try a.pending_actions.append(a.v.alloc, action);
+        } else a.applyTrackAction(action);
+    }
+
+    fn applyTrackAction(a: *App, action: TrackAction) void {
+        switch (action) {
+            .activate => if (a.v.filtered.indices.items.len != 0) {
+                if (a.searching) a.focusPane(.tracks);
+                a.play(a.v.panes.get(.tracks).cursor);
+            },
+            .play => a.play(a.v.panes.get(.tracks).cursor),
+            .previous, .next => a.step(action == .next),
+            .toggle => a.toggle(),
+            .move => |delta| a.moveCursor(.tracks, delta),
+        }
+    }
+
+    fn filterFailed(a: *App, err: anyerror) void {
+        std.log.err("cannot filter library ({s})", .{@errorName(err)});
+        a.pending_actions.clearRetainingCapacity();
+        a.filter_failed = true;
         a.dirty = true;
     }
+
+    fn filterReady(a: *App) void {
+        const result = a.filter_job.?.finish(a.p.io, false);
+        a.filter_job = null;
+        a.v.filtered = result catch |err| {
+            if (a.filter_obsolete.load(.acquire)) return a.startFilter();
+            return a.filterFailed(err);
+        };
+        if (a.filter_obsolete.load(.acquire)) return a.startFilter();
+        a.dirty = true;
+        for (a.pending_actions.items) |action| a.applyTrackAction(action);
+        a.pending_actions.clearRetainingCapacity();
+    }
+
+    fn stopFilter(a: *App) void {
+        a.pending_actions.deinit(a.v.alloc);
+        a.pending_actions = .empty;
+        if (a.filter_job) |*job| {
+            a.filter_obsolete.store(true, .release);
+            if (job.finish(a.p.io, true)) |result| {
+                var indices = result.indices;
+                indices.deinit(a.v.alloc);
+            } else |_| {}
+            a.filter_job = null;
+        }
+    }
+
+    fn pick(a: *App, pane: Pane, row: usize) !void {
+        try a.v.select(pane, row);
+        if (pane != .tracks) a.requestFilter();
+    }
+
     fn drawTracks(a: *App, l: Layout, count: []const u8) !void {
         const d = a.display;
         const v = &a.v;
@@ -544,14 +669,14 @@ const App = struct {
         const title_x = left + 14;
         const width = right - title_x;
         const album_view = v.album != null;
-        const artist_x = if (!album_view) title_x + width * 47 / 100 else if (v.mixed_artists) title_x + width * 69 / 100 else right;
+        const artist_x = if (!album_view) title_x + width * 47 / 100 else if (v.filtered.mixed_artists) title_x + width * 69 / 100 else right;
         const album_x = if (album_view) right else title_x + width * 73 / 100;
         const count_width = count.len * d.normal_pitch;
         const header_right = if (album_view) right - count_width - 12 else right;
         try d.label(left, header_h + 27, header_right - left, theme.text, .bold, v.album orelse v.artist orelse "All tracks");
         if (album_view) {
             try d.label(right - count_width, header_h + 27, count_width, theme.muted, .normal, count);
-            const credit = if (v.mixed_artists) v.artist orelse "Various artists" else v.album_artist orelse "";
+            const credit = if (v.filtered.mixed_artists) v.artist orelse "Various artists" else v.filtered.album_artist orelse "";
             try d.label(left, header_h + 54, artist_x - left - 12, theme.muted, .normal, credit);
         } else {
             try d.label(title_x, header_h + 54, artist_x - title_x, theme.muted, .normal, "Title");
@@ -561,8 +686,8 @@ const App = struct {
         try d.rect(left, l.start(.tracks) - 1, right - left, 1, theme.divider);
         for (0..l.rows(.tracks)) |r| {
             const row = v.panes.get(.tracks).scroll + r;
-            if (row >= v.visible.items.len) break;
-            const idx = v.visible.items[row];
+            if (row >= v.filtered.indices.items.len) break;
+            const idx = v.filtered.indices.items[row];
             const t = v.tracks[idx];
             const y = l.start(.tracks) + r * row_h;
             const selected = row == v.panes.get(.tracks).cursor;
@@ -581,10 +706,10 @@ const App = struct {
             if (artist_x < album_x) try d.label(artist_x, y + 20, album_x - artist_x - 12, theme.muted, .normal, t.artist);
             if (!album_view) try d.label(album_x, y + 20, right - album_x, theme.muted, .normal, t.album);
         }
-        if (v.visible.items.len != 0) return;
+        if (v.filtered.indices.items.len != 0) return;
         const y = l.start(.tracks) + 32;
         if (!a.hasEmptySearch()) {
-            const message = if (a.scanning) "Scanning music folder…" else if (v.tracks.len == 0) "No MP3, WAV, or FLAC files in this folder." else "No tracks match the current filters.";
+            const message = if (a.scanning) "Scanning music folder…" else if (a.filter_job != null) "Filtering tracks…" else if (a.filter_failed) "Could not filter tracks." else if (v.tracks.len == 0) "No MP3, WAV, or FLAC files in this folder." else "No tracks match the current filters.";
             try d.label(left, y, right - left, theme.muted, .normal, message);
             return;
         }
@@ -601,13 +726,13 @@ const App = struct {
     }
 
     fn hasEmptySearch(a: *const App) bool {
-        return !a.scanning and a.v.tracks.len != 0 and a.v.visible.items.len == 0 and a.v.query.len != 0;
+        return !a.scanning and !a.filter_failed and a.filter_job == null and a.v.tracks.len != 0 and a.v.filtered.indices.items.len == 0 and a.v.query.len != 0;
     }
 
-    fn clearSearch(a: *App) !void {
+    fn clearSearch(a: *App) void {
         a.v.query = .{};
         a.accept_paste = false;
-        try a.queryChanged();
+        a.requestFilter();
     }
 
     fn draw(a: *App) !void {
@@ -633,8 +758,8 @@ const App = struct {
         }
         try d.label(59, 32, 90, theme.text, .bold, "ampz");
         try a.drawSearch(l.searchBox());
-        const total = v.visible.items.len;
-        const count = try std.fmt.bufPrint(&buf, "{d} {s}", .{ total, if (total == 1) "track" else "tracks" });
+        const total = v.filtered.indices.items.len;
+        const count = if (a.filter_job != null) "" else try std.fmt.bufPrint(&buf, "{d} {s}", .{ total, if (total == 1) "track" else "tracks" });
         const count_w = count.len * d.normal_pitch;
         if (v.album == null) try d.label(l.w - 20 - count_w, 32, count_w, theme.muted, .normal, count);
         const folder_x = l.searchBox().x + l.searchBox().w + 16;
@@ -659,7 +784,7 @@ const App = struct {
         } else try d.glyph(.right, play_button.x + 18, y + play_button.y + 13, 13, 18, theme.chrome, theme.accent);
         try d.glyph(.right, next_button.x, y + next_button.y, 12, next_button.h, theme.text, theme.chrome);
         try d.glyph(.capsule, next_button.x + 13, y + next_button.y, 3, next_button.h, theme.text, theme.chrome);
-        const track = if (a.p.track) |id| &v.tracks[id] else if (v.visible.items.len != 0) &v.tracks[v.visible.items[v.panes.get(.tracks).cursor]] else null;
+        const track = if (a.p.track) |id| &v.tracks[id] else if (v.filtered.indices.items.len != 0) &v.tracks[v.filtered.indices.items[v.panes.get(.tracks).cursor]] else null;
         const progress = l.progressBar();
         const rail = progress.rail;
         const name = if (a.message.len > 0) a.message else if (track) |t| t.title else "No track selected";
@@ -732,7 +857,7 @@ const App = struct {
                 a.searching = true;
                 const input = &a.v.query;
                 if (x >= box.x + box.w - 25 and input.len != 0) {
-                    try a.clearSearch();
+                    a.clearSearch();
                 } else {
                     const view = X.inputViewport(input.text(), input.cursor, box.w - 36, a.display.normal_pitch);
                     input.cursor = view.start + X.inputHit(input.text()[view.start..view.end], x -| (box.x + 10), a.display.normal_pitch);
@@ -741,7 +866,7 @@ const App = struct {
                 return;
             }
             if (a.hasEmptySearch() and l.clearSearchButton(a.display.normal_pitch).hit(x, y, 0)) {
-                try a.clearSearch();
+                a.clearSearch();
                 a.focusPane(.tracks);
                 return;
             }
@@ -751,11 +876,11 @@ const App = struct {
             if (button != 1) return;
             const dy = y - l.bottom;
             if (previous_button.hit(x, dy, 6)) {
-                a.step(false);
+                try a.trackAction(.previous);
             } else if (play_button.hit(x, dy, 4)) {
-                a.toggle();
+                try a.trackAction(.toggle);
             } else if (next_button.hit(x, dy, 6)) {
-                a.step(true);
+                try a.trackAction(.next);
             } else if (l.volumeSlider().valueAt(x, y, 100)) |value| {
                 a.drag = .volume;
                 a.p.volume = value;
@@ -787,7 +912,7 @@ const App = struct {
         if (a.searching or a.pane != pane) a.last_click = null;
         a.searching = false;
         a.pane = pane;
-        try a.v.pick(pane, i);
+        try a.pick(pane, i);
         if (pane == .tracks and a.last_click == i and time -% a.last_time < 450) {
             a.play(i);
             a.last_click = null;
@@ -844,7 +969,7 @@ const App = struct {
             a.dirty = true;
             if (ctrl) {
                 switch (sym) {
-                    'u', 'U' => try a.clearSearch(),
+                    'u', 'U' => a.clearSearch(),
                     'v', 'V' => if (a.paste == .idle) {
                         try a.display.requestPaste(time);
                         a.paste = .selection;
@@ -856,25 +981,20 @@ const App = struct {
             }
             switch (sym) {
                 0xff1b => {
-                    try a.clearSearch();
+                    a.clearSearch();
                     a.focusPane(a.pane);
                 },
-                0xff0d, 0xff8d => {
-                    if (a.v.visible.items.len != 0) {
-                        a.focusPane(.tracks);
-                        a.play(a.v.panes.get(.tracks).cursor);
-                    }
-                },
+                0xff0d, 0xff8d => try a.trackAction(.activate),
                 0xff09, 0xfe20, 0xff54 => a.focusPane(.tracks),
                 0xff51, 0xff53 => input.move(sym == 0xff53),
                 0xff50 => input.cursor = 0,
                 0xff57 => input.cursor = input.len,
-                0xff08, 0xffff => if (input.erase(sym == 0xffff)) try a.queryChanged(),
+                0xff08, 0xffff => if (input.erase(sym == 0xffff)) a.requestFilter(),
                 else => {
                     const cp = @import("keysym.zig").codepoint(sym) orelse return true;
                     var bytes: [4]u8 = undefined;
                     const len = std.unicode.utf8Encode(cp, &bytes) catch return true;
-                    if (input.insert(bytes[0..len])) try a.queryChanged();
+                    if (input.insert(bytes[0..len])) a.requestFilter();
                 },
             }
             if (!a.searching) a.accept_paste = false;
@@ -883,26 +1003,24 @@ const App = struct {
         switch (sym) {
             'q', 'Q' => return false,
             0xff1b => if (a.v.query.len != 0) {
-                try a.clearSearch();
+                a.clearSearch();
             },
-            ' ' => a.toggle(),
+            ' ' => try a.trackAction(.toggle),
             0xff09, 0xfe20 => a.focusPane(a.pane.next(sym == 0xfe20 or state & 1 != 0)),
             0xff0d, 0xff8d => {
                 const row = a.v.panes.get(a.pane).cursor;
                 if (a.pane == .tracks) {
-                    a.play(row);
+                    try a.trackAction(.play);
                 } else {
-                    try a.v.pick(a.pane, row);
+                    try a.pick(a.pane, row);
                     a.focusPane(a.pane.next(false));
                 }
             },
             0xff52, 0xff54, 0xff55, 0xff56 => {
                 const l = Layout.make(a.display);
-                const n = if (sym == 0xff55 or sym == 0xff56) l.rows(a.pane) else 1;
-                const cursor = &a.v.panes.getPtr(a.pane).cursor;
-                cursor.* = if (sym == 0xff52 or sym == 0xff55) cursor.* -| n else @min(a.v.total(a.pane) -| 1, cursor.* + n);
-                a.v.reveal(l, a.pane);
-                a.last_click = null;
+                const distance: isize = if (sym == 0xff55 or sym == 0xff56) @intCast(l.rows(a.pane)) else 1;
+                const delta = if (sym == 0xff52 or sym == 0xff55) -distance else distance;
+                if (a.pane == .tracks) try a.trackAction(.{ .move = delta }) else a.moveCursor(a.pane, delta);
             },
             0xff51, 0xff53 => if (a.p.timeline()) |timeline| {
                 const delta = @as(usize, timeline.rate) *| 5;
@@ -940,7 +1058,7 @@ const App = struct {
                 const words = X.u32at(&e, 4);
                 const len = X.u32at(&e, 16);
                 if (a.accept_paste and e[1] == 8 and X.u32at(&e, 8) == a.display.utf8_atom and
-                    X.u32at(&e, 12) == 0 and len <= words * 4 and a.v.query.insert(packet.data[0..len])) try a.queryChanged();
+                    X.u32at(&e, 12) == 0 and len <= words * 4 and a.v.query.insert(packet.data[0..len])) a.requestFilter();
             },
             2 => {
                 const state = X.u16at(&e, 28);
@@ -985,6 +1103,7 @@ pub fn run(alloc: std.mem.Allocator, display: *Display, folder: []const u8, play
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     defer app.v.deinit();
+    defer app.stopFilter();
     var stopping = std.atomic.Value(bool).init(false);
     const Scan = @import("job.zig").Job(View.load);
     var scan: ?Scan = try Scan.start(player.io, .{ alloc, arena.allocator(), player.io, player.dir, &stopping });
@@ -1025,6 +1144,7 @@ pub fn run(alloc: std.mem.Allocator, display: *Display, folder: []const u8, play
             .{ .fd = -1, .events = sock.linux.POLL.IN },
             .{ .fd = if (scan) |*job| job.fd else -1, .events = sock.linux.POLL.IN },
             .{ .fd = player.jobFd(), .events = sock.linux.POLL.IN },
+            .{ .fd = if (app.filter_job) |*job| job.fd else -1, .events = sock.linux.POLL.IN },
         };
         if (player.stream) |*s| {
             fds[1].fd = s.fd;
@@ -1054,7 +1174,7 @@ pub fn run(alloc: std.mem.Allocator, display: *Display, folder: []const u8, play
             loaded.query = app.v.query;
             app.v.deinit();
             app.v = loaded;
-            if (app.v.query.len != 0) try app.v.filter();
+            if (app.v.query.len != 0) app.requestFilter();
             app.scanning = false;
             app.dirty = true;
         }
@@ -1062,6 +1182,7 @@ pub fn run(alloc: std.mem.Allocator, display: *Display, folder: []const u8, play
             player.prepared() catch |err| app.failed(err);
             app.dirty = true;
         }
+        if (fds[4].revents != 0) app.filterReady();
         if (fds[0].revents & sock.linux.POLL.OUT != 0) try display.flushOutput();
         if (queued or fds[0].revents & (sock.linux.POLL.IN | sock.linux.POLL.ERR | sock.linux.POLL.HUP | sock.linux.POLL.NVAL) != 0) {
             if (!try app.event()) return;
@@ -1079,14 +1200,17 @@ test "artist selection narrows albums and resets the track selection" {
     defer arena.deinit();
     var view: View = .{ .alloc = arena.allocator(), .tracks = &tracks };
     try view.names("artist", &view.artists);
-    try view.pick(.artists, 2);
+    try view.select(.artists, 2);
+    try view.filter();
     try std.testing.expectEqual(@as(usize, 1), view.albums.items.len);
     try std.testing.expectEqualStrings("Two", view.albums.items[0]);
-    try std.testing.expectEqualSlices(usize, &.{2}, view.visible.items);
-    try view.pick(.artists, 0);
-    try view.pick(.tracks, 2);
-    try view.pick(.albums, 2);
-    try std.testing.expectEqualSlices(usize, &.{ 1, 2 }, view.visible.items);
+    try std.testing.expectEqualSlices(usize, &.{2}, view.filtered.indices.items);
+    try view.select(.artists, 0);
+    try view.filter();
+    try view.select(.tracks, 2);
+    try view.select(.albums, 2);
+    try view.filter();
+    try std.testing.expectEqualSlices(usize, &.{ 1, 2 }, view.filtered.indices.items);
     try std.testing.expectEqual(@as(usize, 0), view.panes.get(.tracks).cursor);
 }
 
@@ -1107,6 +1231,7 @@ test "keyboard browses artists and albums before applying filters" {
     try app.v.names("artist", &app.v.artists);
     try app.v.names("album", &app.v.albums);
     try app.v.filter();
+    defer app.stopFilter();
 
     try t.expectEqual(Pane.tracks, app.pane);
     try t.expect(try app.key(0xff09, 0, 0)); // Tab
@@ -1115,15 +1240,17 @@ test "keyboard browses artists and albums before applying filters" {
     try t.expectEqual(3, app.v.panes.get(.artists).cursor);
     try t.expectEqual(1, app.v.panes.get(.artists).scroll);
     try t.expect(try app.key(0xff52, 0, 0)); // Up to B
-    try t.expectEqual(tracks.len, app.v.visible.items.len);
+    try t.expectEqual(tracks.len, app.v.filtered.indices.items.len);
     try t.expect(try app.key(0xff0d, 0, 0)); // Apply B
+    try finishTestFilters(&app);
     try t.expectEqual(Pane.albums, app.pane);
-    try t.expectEqualSlices(usize, &.{ 1, 2 }, app.v.visible.items);
+    try t.expectEqualSlices(usize, &.{ 1, 2 }, app.v.filtered.indices.items);
     try t.expect(try app.key(0xff54, 0, 0));
     try t.expect(try app.key(0xff54, 0, 0));
     try t.expect(try app.key(0xff8d, 0, 0)); // Keypad Enter applies Two
+    try finishTestFilters(&app);
     try t.expectEqual(Pane.tracks, app.pane);
-    try t.expectEqualSlices(usize, &.{2}, app.v.visible.items);
+    try t.expectEqualSlices(usize, &.{2}, app.v.filtered.indices.items);
 
     try t.expect(try app.key(0xfe20, 1, 0)); // ISO_Left_Tab
     try t.expectEqual(Pane.albums, app.pane);
@@ -1131,20 +1258,23 @@ test "keyboard browses artists and albums before applying filters" {
     try t.expectEqual(Pane.artists, app.pane);
     try t.expect(try app.key(0xff55, 0, 0)); // Page Up to All artists
     try t.expect(try app.key(0xff0d, 0, 0));
+    try finishTestFilters(&app);
     try t.expectEqual(0, app.v.panes.get(.albums).cursor);
-    try t.expectEqual(tracks.len, app.v.visible.items.len);
+    try t.expectEqual(tracks.len, app.v.filtered.indices.items.len);
 
     const l = Layout.make(&display);
     try app.click(1, 20, l.start(.artists) + row_h, 0);
+    try finishTestFilters(&app);
     try t.expectEqual(Pane.artists, app.pane);
     try t.expectEqual(1, app.v.panes.get(.artists).cursor);
-    try t.expectEqualSlices(usize, &.{0}, app.v.visible.items);
+    try t.expectEqualSlices(usize, &.{0}, app.v.filtered.indices.items);
     // Wheel past A while the artist pane has focus. Enter must apply a visible row.
     try app.click(5, 20, l.start(.artists), 0);
     try t.expectEqual(2, app.v.panes.get(.artists).scroll);
-    try t.expectEqualSlices(usize, &.{0}, app.v.visible.items);
+    try t.expectEqualSlices(usize, &.{0}, app.v.filtered.indices.items);
     try t.expect(try app.key(0xff0d, 0, 0));
-    try t.expectEqualSlices(usize, &.{ 1, 2 }, app.v.visible.items);
+    try finishTestFilters(&app);
+    try t.expectEqualSlices(usize, &.{ 1, 2 }, app.v.filtered.indices.items);
     try t.expect(try app.key('/', 0, 0));
     try t.expect(try app.key(0xff09, 0, 0));
     try t.expect(!app.searching);
@@ -1214,17 +1344,21 @@ test "search editing narrows the current filters without triggering playback sho
     var player: Player = .{ .alloc = arena.allocator(), .io = std.testing.io, .dir = .cwd(), .settings = .{ .path = "" }, .track = 1 };
     var app: App = .{ .display = &display, .p = &player, .folder = "Music", .v = .{ .alloc = arena.allocator(), .tracks = &tracks, .artist = "A" } };
     try app.v.filter();
+    defer app.stopFilter();
     try std.testing.expect(try app.key('f', 4, 0));
     for ("q n") |c| try std.testing.expect(try app.key(c, 0, 0));
     try std.testing.expectEqualStrings("q n", app.v.query.text());
-    try std.testing.expectEqualSlices(usize, &.{0}, app.v.visible.items);
+    try finishTestFilters(&app);
+    try std.testing.expectEqualSlices(usize, &.{0}, app.v.filtered.indices.items);
     try std.testing.expect(try app.key('z', 0, 0));
-    try std.testing.expectEqual(0, app.v.visible.items.len);
+    try finishTestFilters(&app);
+    try std.testing.expectEqual(0, app.v.filtered.indices.items.len);
     const clear = Layout.make(&display).clearSearchButton(display.normal_pitch);
     try app.click(1, clear.x + 5, clear.y + 5, 0);
     try std.testing.expect(!app.searching);
     try std.testing.expectEqualStrings("", app.v.query.text());
-    try std.testing.expectEqualSlices(usize, &.{0}, app.v.visible.items);
+    try finishTestFilters(&app);
+    try std.testing.expectEqualSlices(usize, &.{0}, app.v.filtered.indices.items);
     try std.testing.expect(try app.key('/', 0, 0));
     try std.testing.expect(try app.key('z', 0, 0));
     try std.testing.expect(try app.key(0xff09, 0, 0));
@@ -1236,8 +1370,94 @@ test "search editing narrows the current filters without triggering playback sho
     try std.testing.expect(try app.key('z', 0, 0));
     try std.testing.expect(try app.key(0xff1b, 0, 0));
     try std.testing.expect(!app.searching);
-    try std.testing.expectEqualSlices(usize, &.{0}, app.v.visible.items);
+    try finishTestFilters(&app);
+    try std.testing.expectEqualSlices(usize, &.{0}, app.v.filtered.indices.items);
     try std.testing.expectEqual(@as(?usize, 1), player.track);
+}
+
+test "a completed search superseded by edits and a scope change cannot start the wrong track" {
+    const t = std.testing;
+    const tracks = [_]Track{
+        .{ .title = "Live night", .artist = "A", .album = "One", .path = "a.wav" },
+        .{ .title = "Live morning", .artist = "B", .album = "Two", .path = "b.wav" },
+    };
+    var display: Display = .{ .fd = -1, .base = 1, .window = 2, .gc = 3, .pixmap = 4, .depth = 24, .font_normal = 5, .font_bold = 6 };
+    var player: Player = .{ .alloc = t.allocator, .io = t.io, .dir = .cwd(), .settings = .{ .path = "" }, .track = 0 };
+    defer player.stop();
+    const sound = try @import("test_socket.zig").pair();
+    defer sock.close(sound[1]);
+    player.stream = .{ .fd = sound[0], .channel = 1, .credit = 0, .finished = true };
+
+    var app: App = .{ .display = &display, .v = .{ .alloc = t.allocator, .tracks = &tracks }, .p = &player, .folder = "" };
+    defer app.v.deinit();
+    defer app.stopFilter();
+    try app.v.names("artist", &app.v.artists);
+    try t.expect(try app.key('/', 0, 0));
+    try t.expect(try app.key('l', 0, 0));
+    try waitForTestFilter(&app); // Leave the first completion queued in the poll loop.
+    const first_fd = app.filter_job.?.fd;
+    try t.expect(try app.key(0xff0d, 0, 0));
+    try app.pick(.artists, 2);
+    for ("ive m") |c| try t.expect(try app.key(c, 0, 0));
+    try t.expectEqual(0, app.pending_actions.items.len);
+    try t.expectEqual(first_fd, app.filter_job.?.fd);
+    try t.expect(try app.key(0xff0d, 0, 0));
+    app.advanceIfFinished();
+    try t.expectEqual(@as(?usize, 0), player.track);
+    app.filterReady();
+    try t.expect(app.filter_job != null);
+    try t.expectEqual(0, app.v.filtered.indices.items.len);
+    try t.expectEqual(@as(?usize, 0), player.track);
+    try finishTestFilters(&app);
+    try t.expectEqualSlices(usize, &.{1}, app.v.filtered.indices.items);
+    try t.expectEqual(@as(?usize, 1), player.track);
+    try t.expect(!app.searching);
+
+    // Closing the window owns and releases even an unpublished result buffer.
+    app.clearSearch();
+    try t.expect(app.filter_job != null);
+    app.stopFilter();
+    try t.expect(app.filter_job == null);
+}
+
+test "track navigation and Enter use the pending results in input order" {
+    const t = std.testing;
+    const tracks = [_]Track{
+        .{ .title = "First", .artist = "A", .album = "One", .path = "a.wav" },
+        .{ .title = "Live one", .artist = "B", .album = "Two", .path = "b.wav" },
+        .{ .title = "Live two", .artist = "B", .album = "Two", .path = "c.wav" },
+    };
+    var display: Display = .{ .fd = -1, .base = 1, .window = 2, .gc = 3, .pixmap = 4, .depth = 24, .font_normal = 5, .font_bold = 6 };
+    var player: Player = .{ .alloc = t.allocator, .io = t.io, .dir = .cwd(), .settings = .{ .path = "" } };
+    defer player.stop();
+    var app: App = .{ .display = &display, .v = .{ .alloc = t.allocator, .tracks = &tracks }, .p = &player, .folder = "" };
+    defer app.v.deinit();
+    defer app.stopFilter();
+    for ([_]u32{ '/', 'l', 0xff54, 0xff54, 0xff0d, 0xff52 }) |sym| try t.expect(try app.key(sym, 0, 0));
+    try finishTestFilters(&app);
+    try t.expectEqual(@as(?usize, 2), player.track);
+    try t.expectEqual(0, app.v.panes.get(.tracks).cursor);
+}
+
+test "two Next clicks and a volume adjustment survive a pending filter" {
+    const t = std.testing;
+    const tracks: [3]Track = @splat(.{ .title = "Live", .artist = "A", .album = "One", .path = "a.wav" });
+    var display: Display = .{ .fd = -1, .base = 1, .window = 2, .gc = 3, .pixmap = 4, .depth = 24, .font_normal = 5, .font_bold = 6 };
+    var player: Player = .{ .alloc = t.allocator, .io = t.io, .dir = .cwd(), .settings = .{ .path = "" }, .track = 0 };
+    defer player.stop();
+    var app: App = .{ .display = &display, .v = .{ .alloc = t.allocator, .tracks = &tracks }, .p = &player, .folder = "" };
+    defer app.v.deinit();
+    defer app.stopFilter();
+    try t.expect(try app.key('/', 0, 0));
+    try t.expect(try app.key('l', 0, 0));
+    const l = Layout.make(&display);
+    for (0..2) |_| try app.click(1, next_button.x, l.bottom + next_button.y, 0);
+    const volume = l.volumeSlider();
+    try app.click(1, volume.rail.x, volume.rail.y, 0);
+    app.dragPointer(@intCast(volume.rail.x), true);
+    try finishTestFilters(&app);
+    try t.expectEqual(0, player.volume);
+    try t.expectEqual(@as(?usize, 2), player.track);
 }
 
 test "album artist columns stay stable when a query narrows mixed credits" {
@@ -1250,18 +1470,18 @@ test "album artist columns stay stable when a query narrows mixed credits" {
     var view: View = .{ .alloc = t.allocator, .tracks = &tracks, .album = "Solo" };
     defer view.deinit();
     try view.filter();
-    try t.expectEqualStrings("A", view.album_artist.?);
-    try t.expect(!view.mixed_artists);
+    try t.expectEqualStrings("A", view.filtered.album_artist.?);
+    try t.expect(!view.filtered.mixed_artists);
     view.album = "Shared";
     try t.expect(view.query.insert("second"));
     try view.filter();
-    try t.expectEqualSlices(usize, &.{1}, view.visible.items);
-    try t.expect(view.mixed_artists);
+    try t.expectEqualSlices(usize, &.{1}, view.filtered.indices.items);
+    try t.expect(view.filtered.mixed_artists);
     view.artist = "B";
     try view.filter();
-    try t.expectEqual(0, view.visible.items.len);
-    try t.expectEqualStrings("A, B", view.album_artist.?);
-    try t.expect(!view.mixed_artists);
+    try t.expectEqual(0, view.filtered.indices.items.len);
+    try t.expectEqualStrings("A, B", view.filtered.album_artist.?);
+    try t.expect(!view.filtered.mixed_artists);
 }
 
 test "guest artist filter and search find a duet by either performer" {
@@ -1276,9 +1496,10 @@ test "guest artist filter and search find a duet by either performer" {
     try std.testing.expectEqual(2, view.artists.items.len);
     try std.testing.expectEqualStrings("Guest", view.artists.items[0]);
     try std.testing.expect(view.query.insert("gue night"));
-    try view.pick(.artists, 1);
+    try view.select(.artists, 1);
+    try view.filter();
     try std.testing.expectEqualStrings("Duets", view.albums.items[0]);
-    try std.testing.expectEqualSlices(usize, &.{0}, view.visible.items);
+    try std.testing.expectEqualSlices(usize, &.{0}, view.filtered.indices.items);
 }
 
 test "window processes quit while a sound reply is incomplete" {

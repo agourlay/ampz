@@ -35,14 +35,24 @@ fn contains(field: []const u8, word: []const u8, normalize_word: bool) bool {
     return false;
 }
 
-pub fn matches(track: *const Track, query: []const u8) bool {
-    var words = std.mem.tokenizeAny(u8, query, " \t\n\r");
-    while (words.next()) |word| {
-        const normalize_word = needsComposition(word);
-        for ([_][]const u8{ track.title, track.artist, track.album, track.path }) |field| {
-            if (contains(field, word, normalize_word)) break;
-        } else return false;
+pub const Term = struct {
+    text: []const u8,
+    normalize: bool,
+
+    fn init(text: []const u8) Term {
+        return .{ .text = text, .normalize = needsComposition(text) };
     }
+
+    fn matches(term: Term, track: *const Track) bool {
+        for ([_][]const u8{ track.title, track.artist, track.album, track.path }) |field| {
+            if (contains(field, term.text, term.normalize)) return true;
+        }
+        return false;
+    }
+};
+
+pub fn matchesTerms(track: *const Track, terms: []const Term) bool {
+    for (terms) |term| if (!term.matches(track)) return false;
     return true;
 }
 
@@ -54,6 +64,19 @@ pub const Input = struct {
 
     pub fn text(input: *const Input) []const u8 {
         return input.data[0..input.len];
+    }
+
+    // Each pair of adjacent terms needs at least one separator byte.
+    pub const TermBuffer = [(capacity + 1) / 2]Term;
+
+    pub fn terms(input: *const Input, buffer: *TermBuffer) []const Term {
+        var words = std.mem.tokenizeAny(u8, input.text(), " \t\n\r");
+        var count: usize = 0;
+        while (words.next()) |word| {
+            buffer[count] = Term.init(word);
+            count += 1;
+        }
+        return buffer[0..count];
     }
 
     pub fn insert(input: *Input, value: []const u8) bool {
@@ -99,11 +122,31 @@ pub const Input = struct {
     }
 };
 
+pub fn matches(track: *const Track, query: []const u8) bool {
+    var words = std.mem.tokenizeAny(u8, query, " \t\n\r");
+    while (words.next()) |word| if (!Term.init(word).matches(track)) return false;
+    return true;
+}
+
 test "all search terms can match different fields in any order" {
     const track: Track = .{ .title = "東京 Nights", .artist = "Quartet", .album = "Live", .path = "sets/2025/show.mp3" };
     try std.testing.expect(matches(&track, "  LIVE art  東京 2025 niG "));
     try std.testing.expect(matches(&track, "  "));
     try std.testing.expect(!matches(&track, "quartet daylight"));
+}
+
+test "prepare every term of a full search input and match composed text" {
+    const track: Track = .{ .title = "live", .artist = "が", .album = "", .path = "" };
+    var input: Input = .{};
+    const words: [Input.capacity / 2][2]u8 = @splat("L ".*);
+    try std.testing.expect(input.insert(std.mem.asBytes(&words)));
+    var buffer: Input.TermBuffer = undefined;
+    const terms = input.terms(&buffer);
+    try std.testing.expectEqual(Input.capacity / 2, terms.len);
+    try std.testing.expect(matchesTerms(&track, terms));
+    input = .{};
+    try std.testing.expect(input.insert("か\u{3099} LIVE"));
+    try std.testing.expect(matchesTerms(&track, input.terms(&buffer)));
 }
 
 test "insert and delete preserve UTF-8 at the cursor" {

@@ -321,7 +321,7 @@ fn loadAndRelease(alloc: std.mem.Allocator, dir: std.Io.Dir) !void {
 }
 
 fn scan(dir: std.Io.Dir, arena: std.mem.Allocator) !library.Track {
-    const tracks = try library.scan(arena, testing.io, dir);
+    const tracks = try library.scan(arena, testing.allocator, testing.io, dir);
     try testing.expectEqual(1, tracks.len);
     return tracks[0];
 }
