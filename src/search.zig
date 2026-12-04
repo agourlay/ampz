@@ -1,5 +1,5 @@
 const std = @import("std");
-const Track = @import("library.zig").Track;
+const Track = @import("track.zig").Track;
 
 const unicode = @import("text.zig");
 

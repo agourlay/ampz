@@ -93,239 +93,16 @@ fn blend(fg: u32, bg: u32, coverage: u32) u32 {
 pub const Font = enum { normal, bold };
 
 const unicode = @import("text.zig");
-
-const Letter = struct { code: u21 = 0, bitmap: ?*const japanese.Bitmap = null, tile: ?*const emoji.Tile = null, width: usize };
-
-// U+29F8 BIG SOLIDUS, a tall slash missing from the X11 fixed fonts.
-// The eight-pixel stroke spans the full 16-row bitmap.
-const big_solidus: japanese.Bitmap = blk: {
-    var bitmap: japanese.Bitmap = @splat(0);
-    for (0..16) |row| bitmap[2 * row] = @as(u8, 1) << @intCast(row / 2);
-    break :blk bitmap;
-};
-
-// U+0964 DEVANAGARI DANDA, an upright punctuation stroke.
-const danda: japanese.Bitmap = blk: {
-    var bitmap: japanese.Bitmap = @splat(0);
-    for (4..15) |row| bitmap[2 * row] = 0x20;
-    break :blk bitmap;
-};
-
-fn nextLetter(value: []const u8, pos: *usize, pitch: usize) ?Letter {
-    const glyph = unicode.nextGlyph(value, pos) orelse return null;
-    const code = glyph.code;
-    if (code == '⧸') return .{ .code = code, .bitmap = &big_solidus, .width = 9 };
-    if (code == '।') return .{ .code = code, .bitmap = &danda, .width = 6 };
-    const bitmap = if (glyph.tile == null) japanese.lookup(code) else null;
-    const advance = if (glyph.tile != null) 16 else if (bitmap == null) pitch else if (code >= 0xff61 and code <= 0xff9f) @as(usize, 8) else 16;
-    return .{ .code = code, .bitmap = bitmap, .tile = glyph.tile, .width = advance };
-}
-
-// An editing cursor can sit between code points drawn as one glyph. Keep the
-// glyph together and draw the caret at its trailing edge in that case.
-pub fn inputViewport(text: []const u8, cursor: usize, width: usize, pitch: usize) struct { start: usize, end: usize, caret: usize } {
-    var end: usize = 0;
-    var start: usize = 0;
-    var pixels: usize = 0;
-    while (end < cursor) {
-        if (nextLetter(text, &end, pitch)) |letter| pixels += letter.width;
-        while (pixels > width) {
-            if (nextLetter(text, &start, pitch)) |letter| pixels -= letter.width;
-        }
-    }
-    // Include whole glyphs to the right of the caret in the same visible slice.
-    var remaining = width - pixels;
-    while (end < text.len) {
-        var next = end;
-        if (nextLetter(text, &next, pitch)) |letter| {
-            if (letter.width > remaining) break;
-            remaining -= letter.width;
-        }
-        end = next;
-    }
-    return .{ .start = start, .end = end, .caret = pixels };
-}
-
-pub fn inputHit(text: []const u8, x: usize, pitch: usize) usize {
-    var pos: usize = 0;
-    var pixels: usize = 0;
-    while (pos < text.len) {
-        const start = pos;
-        const letter = nextLetter(text, &pos, pitch) orelse continue;
-        if (pixels + (letter.width + 1) / 2 > x) return if (pixels == 0) 0 else start;
-        pixels += letter.width;
-    }
-    return text.len;
-}
-
-fn fitLabel(value: []const u8, width: usize, pitch: usize, buf: *[240]Letter) []const Letter {
-    var used: usize = 0;
-    var pos: usize = 0;
-    var n: usize = 0;
-    while (pos < value.len) {
-        const letter = nextLetter(value, &pos, pitch) orelse continue;
-        if (n == buf.len or letter.width > width - used) break;
-        buf[n] = letter;
-        used += letter.width;
-        n += 1;
-    } else return buf[0..n];
-    if (width >= 3 * pitch) {
-        while (n > buf.len - 3 or width - used < 3 * pitch) {
-            n -= 1;
-            used -= buf[n].width;
-        }
-        @memset(buf[n..][0..3], .{ .code = '.', .width = pitch });
-        n += 3;
-    }
-    return buf[0..n];
-}
-
-test "mixed Japanese and Latin labels fit the column in pixels" {
-    var buf: [240]Letter = undefined;
-    const chars = fitLabel("A東京か\u{3099}ﾝ𠮷", 78, 6, &buf);
-    try std.testing.expectEqual(6, chars.len);
-    for (chars, [_]u21{ 'A', '東', '京', 'が', 'ﾝ', '𠮷' }, [_]usize{ 6, 16, 16, 16, 8, 16 }) |c, code, width| {
-        try std.testing.expectEqual(code, c.code);
-        try std.testing.expectEqual(width, c.width);
-        try std.testing.expectEqual(code != 'A', c.bitmap != null);
-    }
-    const clipped = fitLabel("東京の空", 50, 6, &buf);
-    try std.testing.expectEqual(5, clipped.len);
-    try std.testing.expectEqual(@as(u21, '京'), clipped[1].code);
-    for (clipped[2..]) |c| try std.testing.expectEqual(@as(u21, '.'), c.code);
-}
-
-test "big solidus glyphs fit beside emoji and fullwidth quotes" {
-    var buf: [240]Letter = undefined;
-    for ([_]usize{ 6, 9 }) |pitch| {
-        const letters = fitLabel("🎶⧸⧸＂A＂", 240, pitch, &buf);
-        try std.testing.expectEqual(6, letters.len);
-        try std.testing.expect(letters[0].tile != null);
-        for (letters[1..3]) |slash| {
-            try std.testing.expectEqual(@as(u21, '⧸'), slash.code);
-            try std.testing.expect(slash.bitmap == &big_solidus);
-            try std.testing.expectEqual(9, slash.width);
-        }
-        try std.testing.expect(letters[3].bitmap != null and letters[5].bitmap != null);
-    }
-}
-
-test "search clicks choose the nearest caret around big solidus glyphs" {
-    const text = "界⧸⧸";
-    const start = "界".len;
-    const middle = "界⧸".len;
-    const x = inputViewport(text, start, 100, 6).caret;
-    try std.testing.expectEqual(start, inputHit(text, x + 4, 6));
-    try std.testing.expectEqual(middle, inputHit(text, x + 5, 6));
-    try std.testing.expectEqual(middle, inputHit(text, x + 9 + 4, 6));
-    try std.testing.expectEqual(text.len, inputHit(text, x + 9 + 5, 6));
-}
-
-test "search viewport keeps a composed glyph together across the caret" {
-    const text = "Au\u{0308}Z";
-    for ([_]usize{ "Au".len, "Au\u{0308}".len }) |cursor| {
-        const view = inputViewport(text, cursor, 6, 6);
-        try std.testing.expectEqualStrings("u\u{0308}", text[view.start..view.end]);
-        try std.testing.expectEqualStrings("Z", text[view.end..]);
-        try std.testing.expectEqual(6, view.caret);
-    }
-}
-
-test "search viewport preserves text presentation and excludes a clipped glyph from clicks" {
-    const text = "♥\u{fe0e}Z山";
-    const view = inputViewport(text, "♥".len, 20, 6);
-    const visible = text[view.start..view.end];
-    try std.testing.expectEqualStrings("♥\u{fe0e}Z", visible);
-    try std.testing.expectEqual(6, view.caret);
-    try std.testing.expectEqual(visible.len, inputHit(visible, 20, 6));
-}
-
-test "a full label only ellipsizes when another visible glyph follows" {
-    var buf: [240]Letter = undefined;
-    const letters: [buf.len]u8 = @splat('A');
-    const label = letters ++ "\u{200b}";
-    for ([_]usize{ 6, 9 }) |pitch| {
-        const full = fitLabel(label, buf.len * pitch, pitch, &buf);
-        try std.testing.expectEqual(buf.len, full.len);
-        for (full) |letter| try std.testing.expectEqual(@as(u21, 'A'), letter.code);
-        const clipped = fitLabel(label ++ "B", buf.len * pitch, pitch, &buf);
-        for (clipped[buf.len - 3 ..]) |letter| try std.testing.expectEqual(@as(u21, '.'), letter.code);
-    }
-}
-
-test "danda and Hangul fit alongside Latin letters in both fonts" {
-    const label = "A।가흩힣।B";
-    var buf: [240]Letter = undefined;
-    for ([_]usize{ 6, 9 }) |pitch| {
-        var text = (try std.unicode.Utf8View.init(label)).iterator();
-        var width: usize = 0;
-        const letters = fitLabel(label, 100, pitch, &buf);
-        for (letters) |letter| {
-            const code = text.nextCodepoint() orelse return error.UnexpectedGlyph;
-            try std.testing.expectEqual(code, letter.code);
-            const expected_width: usize = switch (code) {
-                '।' => 6,
-                0xac00...0xd7a3 => 16,
-                else => pitch,
-            };
-            try std.testing.expectEqual(expected_width, letter.width);
-            if (code > 127) {
-                const bitmap = letter.bitmap orelse return error.MissingGlyph;
-                try std.testing.expect(!std.mem.allEqual(u8, bitmap, 0));
-            }
-            width += expected_width;
-        }
-        try std.testing.expect(text.nextCodepoint() == null);
-        try std.testing.expectEqual(letters.len, fitLabel(label, width, pitch, &buf).len);
-        const clipped = fitLabel(label, width - 1, pitch, &buf);
-        try std.testing.expectEqual(@as(u21, '.'), clipped[clipped.len - 1].code);
-    }
-}
-
-test "zero-width spaces, decomposed umlauts and the reference mark fit in both fonts" {
-    var buf: [240]Letter = undefined;
-    for ([_]usize{ 6, 9 }) |pitch| {
-        const spaced = fitLabel("\u{200b}山\u{200b}川\u{200b}", 32, pitch, &buf);
-        try std.testing.expectEqual(2, spaced.len);
-        try std.testing.expectEqual(@as(u21, '山'), spaced[0].code);
-        try std.testing.expectEqual(@as(u21, '川'), spaced[1].code);
-
-        const accented = fitLabel("u\u{0308}Z", 2 * pitch, pitch, &buf);
-        try std.testing.expectEqual(2, accented.len);
-        try std.testing.expectEqual(@as(u21, 'ü'), accented[0].code);
-        try std.testing.expectEqual(@as(u21, 'Z'), accented[1].code);
-
-        const mark = fitLabel("※", 16, pitch, &buf);
-        try std.testing.expectEqual(1, mark.len);
-        try std.testing.expectEqual(16, mark[0].width);
-        const bitmap = mark[0].bitmap orelse return error.MissingGlyph;
-        try std.testing.expect(!std.mem.allEqual(u8, bitmap, 0));
-    }
-}
-
-test "color emoji sequences fit as one glyph alongside Japanese and emoticons" {
-    var buf: [240]Letter = undefined;
-    const letters = fitLabel("夜👩🏽‍🎤🇯🇵1️⃣❤️:-)", 98, 6, &buf);
-    try std.testing.expectEqual(8, letters.len);
-    try std.testing.expect(letters[0].bitmap != null);
-    for (letters[1..5]) |letter| {
-        try std.testing.expect(letter.tile != null);
-        try std.testing.expectEqual(16, letter.width);
-    }
-    for (letters[5..], ":-)") |letter, ascii| try std.testing.expectEqual(ascii, letter.code);
-    const clipped = fitLabel("👩🏽‍🎤🇯🇵🎶🎶", 34, 6, &buf);
-    try std.testing.expectEqual(4, clipped.len);
-    try std.testing.expect(clipped[0].tile != null);
-    for (clipped[1..]) |letter| try std.testing.expectEqual(@as(u21, '.'), letter.code);
-    const text_heart = fitLabel("♥\u{fe0e}", 6, 6, &buf);
-    try std.testing.expectEqual(1, text_heart.len);
-    try std.testing.expect(text_heart[0].tile == null);
-}
+const labels = @import("label.zig");
+const Letter = labels.Letter;
+pub const inputHit = labels.inputHit;
+pub const inputViewport = labels.inputViewport;
 
 const Event = struct {
+    const max_reply_bytes = 1024;
     header: [32]u8,
     // The only non-keyboard reply after startup is a bounded clipboard property.
-    data: [@import("search.zig").Input.capacity]u8 = undefined,
+    data: [max_reply_bytes]u8 = undefined,
 };
 
 pub const Display = struct {
@@ -378,6 +155,28 @@ pub const Display = struct {
         const path = try std.fmt.allocPrint(alloc, "/tmp/.X11-unix/X{s}", .{number});
         const fd = sock.connect(path, 0) catch return error.CannotConnectToDisplay;
         errdefer sock.close(fd);
+        const setup = try readSetup(init, fd, number);
+        if (setup.len < 32 or screen >= setup[20]) return error.InvalidDisplay;
+        const base = u32at(setup, 4);
+        var self: Display = .{ .allocator = init.gpa, .fd = fd, .base = base, .window = base + 1, .gc = base + 2, .pixmap = base + 3, .font_normal = base + 4, .font_bold = base + 5, .depth = 0 };
+        const root = try self.selectScreen(setup, screen);
+        const low = setup[26];
+        const high = setup[27];
+        if (low == 0 or low > high) return error.InvalidDisplay;
+        errdefer self.pending.deinit(self.allocator);
+        errdefer self.mapping_bytes.deinit(self.allocator);
+        try self.refreshKeys(low, high - low + 1);
+        self.protocols = try self.atom("WM_PROTOCOLS");
+        self.delete_atom = try self.atom("WM_DELETE_WINDOW");
+        self.name_atom = try self.atom("_NET_WM_NAME");
+        self.utf8_atom = try self.atom("UTF8_STRING");
+        self.clipboard = try self.atom("CLIPBOARD");
+        try self.createWindow(root);
+        return self;
+    }
+    fn readSetup(init: std.process.Init, fd: sock.Fd, number: []const u8) ![]const u8 {
+        const alloc = init.arena.allocator();
+        const env = init.environ_map;
         const auth_path = env.get("XAUTHORITY") orelse try std.fs.path.join(alloc, &.{ env.get("HOME") orelse ".", ".Xauthority" });
         const data = std.Io.Dir.cwd().readFileAlloc(init.io, auth_path, alloc, .limited(1024 * 1024)) catch "";
         var uts: sock.linux.utsname = undefined;
@@ -397,10 +196,11 @@ pub const Display = struct {
         if (head[0] != 1) return error.DisplayAuthorizationFailed;
         const setup = try alloc.alloc(u8, @as(usize, u16at(&head, 6)) * 4);
         try sock.read(fd, setup);
-        if (setup.len < 32 or screen >= setup[20]) return error.InvalidDisplay;
-        const base = u32at(setup, 4);
+        return setup;
+    }
+
+    fn selectScreen(self: *Display, setup: []const u8, screen: u8) !u32 {
         var offset = 32 + aligned(u16at(setup, 16)) + @as(usize, setup[21]) * 8;
-        var self: Display = .{ .allocator = init.gpa, .fd = fd, .base = base, .window = base + 1, .gc = base + 2, .pixmap = base + 3, .font_normal = base + 4, .font_bold = base + 5, .depth = 0 };
         var root: u32 = 0;
         for (0..@as(usize, screen) + 1) |_| {
             if (offset + 40 > setup.len) return error.InvalidDisplay;
@@ -422,17 +222,10 @@ pub const Display = struct {
             }
         }
         if (self.depth < 15) return error.TrueColorDisplayRequired;
-        const low = setup[26];
-        const high = setup[27];
-        if (low == 0 or low > high) return error.InvalidDisplay;
-        errdefer self.pending.deinit(self.allocator);
-        errdefer self.mapping_bytes.deinit(self.allocator);
-        try self.refreshKeys(low, high - low + 1);
-        self.protocols = try self.atom("WM_PROTOCOLS");
-        self.delete_atom = try self.atom("WM_DELETE_WINDOW");
-        self.name_atom = try self.atom("_NET_WM_NAME");
-        self.utf8_atom = try self.atom("UTF8_STRING");
-        self.clipboard = try self.atom("CLIPBOARD");
+        return root;
+    }
+
+    fn createWindow(self: *Display, root: u32) !void {
         const w = try self.req(1, 0, 40);
         put32(w, 4, self.window);
         put32(w, 8, root);
@@ -468,8 +261,8 @@ pub const Display = struct {
         const map = try self.req(8, 0, 8);
         put32(map, 4, self.window);
         try self.flush();
-        return self;
     }
+
     pub fn close(d: *Display) void {
         d.pending.deinit(d.allocator);
         d.outgoing.deinit(d.allocator);
@@ -664,7 +457,7 @@ pub const Display = struct {
         put32(b, 4, d.window);
         put32(b, 8, 9);
         put32(b, 12, d.utf8_atom);
-        put32(b, 20, @intCast((limit + 3) / 4));
+        put32(b, 20, @intCast((@min(limit, Event.max_reply_bytes) + 3) / 4));
         try d.flush();
     }
 
@@ -827,26 +620,28 @@ pub const Display = struct {
         if (x >= d.width or y > d.height or value.len == 0) return;
         const pitch = if (font == .bold) d.bold_pitch else d.normal_pitch;
         var buffer: [240]Letter = undefined;
-        const chars = fitLabel(value, @min(width, d.width - x), pitch, &buffer);
+        const chars = labels.fitLabel(value, @min(width, d.width - x), pitch, &buffer);
         var pos = x;
         var i: usize = 0;
         while (i < chars.len) {
-            if (chars[i].tile) |tile| {
-                try d.emojiChar(pos, y, tile);
-                pos += chars[i].width;
-                i += 1;
-            } else if (chars[i].bitmap) |bitmap| {
-                try d.ink(color);
-                try d.bitmapChar(pos, y, bitmap);
-                pos += chars[i].width;
-                i += 1;
-            } else {
-                const start = i;
-                while (i < chars.len and chars[i].bitmap == null and chars[i].tile == null) i += 1;
-                try d.ink(color);
-                try d.textRun(pos, y, font, chars[start..i]);
-                pos += (i - start) * pitch;
+            const letter = chars[i];
+            switch (letter.glyph) {
+                .emoji => |tile| try d.emojiChar(pos, y, tile),
+                .bitmap => |bitmap| {
+                    try d.ink(color);
+                    try d.bitmapChar(pos, y, bitmap);
+                },
+                .font => {
+                    const start = i;
+                    while (i < chars.len and chars[i].glyph == .font) i += 1;
+                    try d.ink(color);
+                    try d.textRun(pos, y, font, chars[start..i]);
+                    pos += (i - start) * pitch;
+                    continue;
+                },
             }
+            pos += letter.width;
+            i += 1;
         }
     }
     pub fn present(d: *Display) !void {

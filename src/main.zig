@@ -69,12 +69,23 @@ pub fn main(init: std.process.Init) !void {
     try ui.run(init.gpa, &display, folder, &player);
 }
 test {
-    _ = @import("parser_fuzz.zig");
+    // Register suites even when a test filter skips all of their importers.
+    _ = @import("browser.zig");
     _ = @import("config.zig");
-    _ = @import("mp3.zig");
+    _ = @import("flac.zig");
+    _ = @import("id3.zig");
+    _ = @import("keysym.zig");
+    _ = @import("label.zig");
+    _ = @import("layout.zig");
     _ = @import("library.zig");
+    _ = @import("mp3.zig");
+    _ = @import("parser_fuzz.zig");
     _ = @import("player.zig");
     _ = @import("pulse.zig");
+    _ = @import("search.zig");
+    _ = @import("song.zig");
+    _ = @import("track.zig");
     _ = @import("ui.zig");
+    _ = @import("wav.zig");
     _ = @import("x11.zig");
 }

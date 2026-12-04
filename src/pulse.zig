@@ -3,17 +3,7 @@ const std = @import("std");
 const socket = @import("socket.zig");
 const control = std.math.maxInt(u32);
 const Command = enum(u32) { failure = 0, reply = 2, create = 3, auth = 8, name = 9, drain = 12, cork = 41, request = 61, killed = 64, _ };
-pub const SampleFormat = enum(u8) {
-    s16le = 3,
-    float32le = 5,
-
-    pub fn bytesPerSample(f: SampleFormat) usize {
-        return switch (f) {
-            .s16le => 2,
-            .float32le => 4,
-        };
-    }
-};
+pub const SampleFormat = @import("pcm.zig").SampleFormat;
 
 const Packet = struct {
     buf: [1024]u8 = undefined,
